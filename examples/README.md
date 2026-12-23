@@ -39,4 +39,4 @@ To write a separate project, call `fl_write_arrangement` with the original two p
 3. Use `fl_write_edit` with `source`, `edits_file`, `preview_id` and a new `destination` such as `Mixed.flp`. Confirm the drum routes with `fl_saved_mixer`.
 4. Repeat with `Mixed.flp` as the source and [demo-duck.edits.json](demo-duck.edits.json) as the edit. This places an envelope on Playlist track 7 that lowers the bass fader on 140 kick hits, recovering over half a beat. Use a new destination and compare the same bars.
 
-For more detail see the [score format](../USAGE.md#score-format) and [production guide](../PRODUCTION.md).
+For more detail see the [score format](../docs/usage.md#score-format) and [production guide](../docs/production.md).

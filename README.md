@@ -4,7 +4,7 @@ Control FL Studio from an MCP client such as Codex. Ask it to lay out a song, ro
 
 **v0.4.0** · **48 tools** · **Apple Silicon** · [Apache-2.0](LICENSE)
 
-[Quick start](#quick-start) · [64-bar demo](examples/README.md) · [Arranging and listening](USAGE.md) · [Mixing and production](PRODUCTION.md) · [Troubleshooting](USAGE.md#connection-troubleshooting)
+[Quick start](#quick-start) · [64-bar demo](examples/README.md) · [Arranging and listening](docs/usage.md) · [Mixing and production](docs/production.md) · [Troubleshooting](docs/usage.md#connection-troubleshooting) · [Repository layout](#repository-layout)
 
 | What you want to do | How it works |
 | --- | --- |
@@ -45,7 +45,7 @@ Leave the server running in that terminal while setting up MIDI. It waits quietl
 1. In FL Studio, enable **Options → Enable MIDI remote control** and **Enable MIDI output**. The output switch affects all MIDI devices.
 2. Open **Options → MIDI settings** and refresh the device list. Enable the **Blood FL MCP** input and choose **Blood FL MCP** as the controller type.
 3. Assign the same unused port number to the **Blood FL MCP** input and output. Leave master sync off.
-4. In a second terminal, run `"$HOME/.local/bin/blood-fl-mcp" --status`. Look for `"connected":true`, the tempo and the current pattern. If it fails, check the [connection guide](USAGE.md#connection-troubleshooting).
+4. In a second terminal, run `"$HOME/.local/bin/blood-fl-mcp" --status`. Look for `"connected":true`, the tempo and the current pattern. If it fails, check the [connection guide](docs/usage.md#connection-troubleshooting).
 
 ### 3. Connect Codex
 
@@ -77,12 +77,23 @@ Then try a preview.
 ## Learn the workflows
 
 - [Try the six-channel demo](examples/README.md) to arrange 64 bars, group the drums and duck the bass.
-- [Make a song](USAGE.md#make-a-song) from existing patterns or a JSON score. [Listen to a render](USAGE.md#verify-a-song-by-ear) or [edit live steps](USAGE.md#live-controls-and-rhythm-preview).
-- [Mix and route](PRODUCTION.md#mix-and-route), [edit sounds and notes](PRODUCTION.md#sounds-and-notes), [write automation](PRODUCTION.md#automation), [export stems](PRODUCTION.md#stems-and-measurements) and [recover a version](PRODUCTION.md#save-and-recover).
+- [Make a song](docs/usage.md#make-a-song) from existing patterns or a JSON score. [Listen to a render](docs/usage.md#verify-a-song-by-ear) or [edit live steps](docs/usage.md#live-controls-and-rhythm-preview).
+- [Mix and route](docs/production.md#mix-and-route), [edit sounds and notes](docs/production.md#sounds-and-notes), [write automation](docs/production.md#automation), [export stems](docs/production.md#stems-and-measurements) and [recover a version](docs/production.md#save-and-recover).
+
+## Repository layout
+
+| Directory | What’s inside |
+| --- | --- |
+| [`src/`](src/) | Blood server. Start at [`main.blood`](src/main.blood) or follow the [source guide](src/README.md) to a specific tool. |
+| [`controller/`](controller/) | Python scripts that run inside FL Studio for live control. |
+| [`native/`](native/) | C code for macOS MIDI, file access, rendering and audio analysis. |
+| [`tests/`](tests/) | Offline fixtures, installer checks and the optional live smoke test. |
+| [`docs/`](docs/) | User guides for arranging, rendering previews and mixing. |
+| [`examples/`](examples/) | A 64-bar demo score and reusable mixer and automation edits. |
 
 ## Maintenance
 
-`./check.sh` builds the server and runs Blood, native C, Python and stdio checks. For an optional live read-only check, run `python3 -B tests/smoke.py --live` from this directory. See the [implementation notes](USAGE.md#implementation) for the source layout.
+`./check.sh` builds the server and runs Blood, native C, Python and stdio checks. For an optional live read-only check, run `python3 -B tests/smoke.py --live` from this directory.
 
 To upgrade, rebuild and repeat the binary and controller installation. Reload the controller and restart your MCP client. Keep your existing registration if the executable path is unchanged.
 

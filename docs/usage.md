@@ -1,8 +1,8 @@
 # Arranging, listening and live control
 
-[Setup](README.md#quick-start) · [Arrangement scores](#make-a-song) · [Rendering](#verify-a-song-by-ear) · [Live controls](#live-controls-and-rhythm-preview) · [Troubleshooting](#connection-troubleshooting) · [Implementation](#implementation)
+[Setup](../README.md#quick-start) · [Arrangement scores](#make-a-song) · [Rendering](#verify-a-song-by-ear) · [Live controls](#live-controls-and-rhythm-preview) · [Troubleshooting](#connection-troubleshooting) · [Source guide](../src/README.md)
 
-Use absolute paths for all saved files. Live commands target the current FL Studio session. Save any changes you want the file tools to see. For advanced mixing, Piano Roll editing, automation and recovery, see the [production guide](PRODUCTION.md).
+Use absolute paths for all saved files. Live commands target the current FL Studio session. Save any changes you want the file tools to see. For advanced mixing, Piano Roll editing, automation and recovery, see the [production guide](production.md).
 
 ## Make a song
 
@@ -56,11 +56,11 @@ Suppose `fl_project` reports a one-bar Pattern 1 with piano on file channel 5, 8
 
 For a larger song, store only the score fields in a UTF-8 `.score.json` file. Pass `source` and `score_file` as absolute paths to `fl_preview_arrangement`. For `fl_write_arrangement`, pass those two paths plus `preview_id` and `destination`. Keep paths, paging and the preview ID outside the score. A score file cannot load other files or issue commands.
 
-The [D minor example](examples/README.md) builds 64 bars from six playable channels at 112 BPM. The score adds 11 patterns, 140 clips on six tracks and eight section markers. The example also includes two optional mixer and automation edits.
+The [D minor example](../examples/README.md) builds 64 bars from six playable channels at 112 BPM. The score adds 11 patterns, 140 clips on six tracks and eight section markers. The example also includes two optional mixer and automation edits.
 
 ### Compatibility and limits
 
-- Use trusted, saved FL Studio 26 project files with modern Playlist records. Tested on build 26.2.3.5744. Scores use whole bars in 4/4. The [existing Playlist editor](PRODUCTION.md#playlist-and-piano-roll) also accepts fractional bars. Duration is estimated from the initial tempo. Tempo automation, changing meter and reverb tails can affect playback time.
+- Use trusted, saved FL Studio 26 project files with modern Playlist records. Tested on build 26.2.3.5744. Scores use whole bars in 4/4. The [existing Playlist editor](production.md#playlist-and-piano-roll) also accepts fractional bars. Duration is estimated from the initial tempo. Tempo automation, changing meter and reverb tails can affect playback time.
 - A project must be a regular `.flp` up to 64 MiB. A score file can be up to 1 MiB. Inline MCP messages have a 256 KiB limit. Each score can add up to 128 patterns with up to 4,096 notes each, 500 track labels, 256 markers, 2,048 clip instructions and 8,192 expanded clips across at most 4,096 bars.
 - The arrangement writer places pattern clips using existing instruments. To add sounds, effects or automation and change existing clips, use `fl_preview_edit`, `fl_audition_edit` and `fl_write_edit`. Imported samples become Sampler channels. Keep external assets available and save versions beside the source when paths are relative.
 
@@ -103,7 +103,7 @@ Each listening result contains a text report, matching `structuredContent`, and 
 
 The inline preview is up to **eight seconds** of 24 kHz, 16-bit audio with the original channel count. Check `audio.preview_truncated` when the selection is longer. Listen to subsequent windows or save the complete range. `destination` on either audio tool writes the full requested PCM or float samples at the source rate and precision. It omits cue and loop metadata. The saved audio and the measurements use the original rendered samples before preview conversion.
 
-The `audio` object reports exact frame offsets, duration, sample rate, format, sample peak and RMS in dBFS. It includes full-scale and over-range sample counts, leading and trailing quiet time below −60 dBFS, DC offset and, for stereo, left, right and mono RMS plus stereo correlation. A level of `null` means zero amplitude, and correlation is undefined if either side is silent. For integrated LUFS, estimated true peak, spectral energy, low-end overlap and level-matched A/B audio, see [Stems and measurements](PRODUCTION.md#stems-and-measurements).
+The `audio` object reports exact frame offsets, duration, sample rate, format, sample peak and RMS in dBFS. It includes full-scale and over-range sample counts, leading and trailing quiet time below −60 dBFS, DC offset and, for stereo, left, right and mono RMS plus stereo correlation. A level of `null` means zero amplitude, and correlation is undefined if either side is silent. For integrated LUFS, estimated true peak, spectral energy, low-end overlap and level-matched A/B audio, see [Stems and measurements](production.md#stems-and-measurements).
 
 ### Render behavior and limits
 
@@ -131,7 +131,7 @@ Patterns start at **1**. Live channels, mixer tracks, effect slots, parameters a
 | `fl_set_step` | Change `pitch` (0–127) or `velocity` (1–127) on an existing hit specified by `channel`, `pattern` and `step`. |
 | `fl_set_channel` | Change `name`, `volume`, `pan`, `muted` or mixer destination `track` for a `channel`. |
 | `fl_mixer` | Read mixer faders, pan, mute, stereo separation and instantaneous stereo peaks. A peak of 1 represents 0 dBFS. |
-| `fl_set_mixer` | Change `name`, `volume`, `pan`, `separation` or `muted`. Use `volume_db` or `solo` separately. See [routing and snapshots](PRODUCTION.md#mix-and-route). |
+| `fl_set_mixer` | Change `name`, `volume`, `pan`, `separation` or `muted`. Use `volume_db` or `solo` separately. See [routing and snapshots](production.md#mix-and-route). |
 | `fl_effects` | List loaded effects on `track` with their slot, name, enabled state and mix. |
 | `fl_set_effect` | Supply `track`, `slot` and the exact `plugin` name to change `enabled` or `mix`. |
 | `fl_parameters` | Read parameter IDs, normalized values and display strings. For instruments use `index` = channel and `slot` = -1. For effects use `index` = track and the actual `slot`. |
@@ -163,14 +163,3 @@ Use `x` to turn a step on, `.` to clear it and `-` to leave it alone. Both strin
 - In **Options → MIDI settings**, use **Refresh device list**. Enable the **Blood FL MCP** input, select **Blood FL MCP** as the controller type, and match its port number on the **Blood FL MCP** output. Choose a port number that no other device uses.
 - Under **View → Script output**, look for the Blood FL MCP tab and `Paired MIDI output: True`. After updating the three controller files, reload the script or reconnect the ports. Close modal dialogs and wait for project loading to finish.
 - In another terminal, run `"$HOME/.local/bin/blood-fl-mcp" --status`. If the tools are available but an effect is missing, check the track and zero-based slot with `fl_effects`. Instrument and effect parameters vary by plugin.
-
-## Implementation
-
-- `editor.blood` applies ordered changes in memory and reparses each result. `instruments.blood`, `note_edit.blood`, `playlist_edit.blood`, `saved_mix.blood`, `automation.blood` and `duck.blood` implement the edit operations. FL Studio 26's [automation data](https://fileformats.org/audio/music-project/flp/fl26/event-reference/channels/) and [mixer events](https://fileformats.org/audio/music-project/flp/fl26/event-reference/mixer/) are version dependent. `native/library.c` searches known sound libraries. `versions.blood` handles verified version copies and guarded open requests.
-- `controller/blood_mix.py` handles live routing and snapshot recall. `stems.blood` isolates sources for temporary renders. `meter.blood` calls `native/metering.c` for K-weighted levels, intersample peaks, Accelerate FFT analysis, overlap and matched listening.
-- `audio_tools.blood` defines the audio requests and encodes the listening attachment. `audition.blood` prepares the copy, schedules pattern auditions, checks the source revision and reports audio warnings. `native/renderer.c` manages a separate FL process. `native/wave.c` handles bounded sample I/O and exclusive output creation. `native/audio.c` calculates levels and uses Apple AudioToolbox for the inline preview.
-- `project.blood` and `inspect.blood` read the [FLP events](https://fileformats.org/audio/music-project/flp/fl26/events/) and selected Playlist. `score.blood` validates [notes](https://fileformats.org/audio/music-project/flp/fl26/notes/) and placements. `arrange.blood` writes [Playlist items](https://fileformats.org/audio/music-project/flp/fl26/playlist-items/) and re-parses the result. `native/project.c` handles bounded file access, the source and result fingerprint and exclusive publication. This file support is independent of Image-Line and may need updates when FL Studio changes its format.
-- `main.blood` serves bounded newline-delimited messages, encodes MIDI-safe JSON and checks readiness. `protocol.blood` implements [MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover), legacy initialization, ping, tool discovery and calls. `tools.blood` defines input schemas, validation and rhythm generation.
-- `native/port.c` creates a virtual CoreMIDI pair and reassembles framed SysEx replies. Multiple clients on the same Mac share the ports using a per-user Mach message port. The endpoints live only while a server owns them. Readiness probes can repeat. Edits are transmitted once and expire after 2.5 seconds.
-- `controller/device_BloodFL.py` handles SysEx inside FL Studio. `controller/blood_fl_actions.py` restricts commands to explicit [FL Studio MIDI scripting API](https://www.image-line.com/fl-studio-learning-content/fl-studio-online-manual/html/midi_scripting.htm) calls. No loopback driver, network listener, web service or background login item is required.
-- Treat the Mac's local MIDI environment and connected MCP clients as trusted. MIDI packets are unauthenticated. Do not route these ports to external devices or MIDI networks. Tool responses include project and plugin names, which the connected MCP client can pass to its model.

@@ -1,6 +1,6 @@
 # Producing a song with Blood FL MCP
 
-See the [setup instructions](README.md#quick-start) and [arrangement and rendering guide](USAGE.md). The following workflows use saved FL Studio 26 projects and the live FL Studio controller on macOS.
+See the [setup instructions](../README.md#quick-start) and [arrangement and rendering guide](usage.md). The following workflows use saved FL Studio 26 projects and the live FL Studio controller on macOS.
 
 ## Preview, listen and publish
 
@@ -12,7 +12,7 @@ See the [setup instructions](README.md#quick-start) and [arrangement and renderi
 
 For reusable changes, put the array alone in a UTF-8 file ending in `.edits.json` and supply its absolute path in `edits_file` instead of `operations`. Each program supports 1–64 operations, sequentially applied. Large projects may need smaller batches. The file limit is 1 MiB and a single inline MCP message is limited to 256 KiB. All output paths must be unused. New sample files are referenced by path and included in preview change detection. Keep dependencies in place. The digest of an FLP alone does not cover external samples or future plugin changes.
 
-The [worked example](examples/README.md) includes a [drum bus and level adjustments](examples/demo-mix.edits.json) and [kick-triggered ducking](examples/demo-duck.edits.json). Confirm the IDs and routing on your own project before using either file.
+The [worked example](../examples/README.md) includes a [drum bus and level adjustments](../examples/demo-mix.edits.json) and [kick-triggered ducking](../examples/demo-duck.edits.json). Confirm the IDs and routing on your own project before using either file.
 
 ## Mix and route
 
@@ -60,7 +60,7 @@ For the live project, `fl_presets` lists exposed presets for a plugin at `index`
 
 In a saved project, `clone`, `load_instrument` and `load_sample` create new channels above the largest file channel ID. A new instrument or sample needs a `name` and a `path`. An optional `insert` routes it to the mixer. Samples can use WAV, AIFF or FLAC up to 1 GiB. The Sampler references the audio file on disk. The project must already contain a supported Sampler or instrument channel for the native layout. Add material to the new channel using `notes` or `remap`. Audition with `scope` set to `channel` and `ids` containing the new file channel ID.
 
-In the [demo score](examples/demo.score.json), patterns 9 and 10 play chords on channel 5. On a six-channel template with IDs 0–5 and mixer insert 9 free, these operations put the chords on a second instrument and introduce subtle timing and velocity variation. Run them before adding automation so the new channel gets ID 6.
+In the [demo score](../examples/demo.score.json), patterns 9 and 10 play chords on channel 5. On a six-channel template with IDs 0–5 and mixer insert 9 free, these operations put the chords on a second instrument and introduce subtle timing and velocity variation. Run them before adding automation so the new channel gets ID 6.
 
 ```json
 [
@@ -73,7 +73,7 @@ In the [demo score](examples/demo.score.json), patterns 9 and 10 play chords on 
 ### Playlist and Piano Roll
 
 - `clip` changes the active Playlist in the new version. Its zero-based `clip` index is the page's `start` plus the index in `clips`. Specify `mode` of `move`, `copy`, `update` or `delete`. Change `bar`, `track` or `muted`. Pattern clips also allow `pattern` and `bars` changes. `add_clip` places another pattern. Bars and track numbers begin at 1. Fractional bars round to the nearest tick. New placements must have free space. Clip indices can shift after each edit.
-- `notes` changes an existing pattern wherever it plays. Modes are `append`, `replace` and `delete`. On replace or delete, select existing note starts by optional file `channel`, `pitch`, inclusive `start_step` and exclusive `end_step`. With no selection the entire pattern is affected. Omit `notes` on delete. For a new pattern use [the arrangement writer](USAGE.md#make-a-song).
+- `notes` changes an existing pattern wherever it plays. Modes are `append`, `replace` and `delete`. On replace or delete, select existing note starts by optional file `channel`, `pitch`, inclusive `start_step` and exclusive `end_step`. With no selection the entire pattern is affected. Omit `notes` on delete. For a new pattern use [the arrangement writer](usage.md#make-a-song).
 - Each note is `[channel, step, pitch, velocity, length, slide, fine_cents, pan]`. The first five values are required. Steps count 16ths from 0, and lengths are in 16ths. Use 0 length only on the step grid. A slide flag of 1 needs a positive length, a compatible FL instrument and an overlapping sounding note. Fine pitch uses 10-cent increments from −1200 to +1200. Pan runs from 0 to 128 with 64 centered. Read `notes` and `note_details` together in `fl_project`.
 - `humanize` accepts `patterns` with optional `channel`, `seed`, timing jitter in `timing_ticks`, velocity jitter in `velocity`, `transpose` in semitones, and `swing` from 0 to 1. Swing delays odd 16ths by up to half a step. An off-grid step becomes a short Piano Roll note. `remap` moves notes to another channel, with optional `copy: true` or `transpose`.
 
@@ -130,7 +130,7 @@ Use `fl_render_stem` for one aligned export per call. Pass `source`, `scope`, an
 | `playlist` | The specified one-based Playlist rows, including their shared instruments. Automation clips stay active. |
 | `bus` | Only the selected direct sends to Master. Upstream audio, sidechain triggers and effects remain active. Use this for a drum group, wet-only return or sidechained bass. |
 
-In the [demo](examples/README.md), the drum bus is insert 7 and the bass is insert 5. To check for overlap, export one stem with `scope: "channel"` and `ids: [0]` for the kick and another with `ids: [4]` for bass. If you add a sidechain compressor on the bass as in the mixer example, use `scope: "bus"` and `ids: [5]` to keep its trigger active.
+In the [demo](../examples/README.md), the drum bus is insert 7 and the bass is insert 5. To check for overlap, export one stem with `scope: "channel"` and `ids: [0]` for the kick and another with `ids: [4]` for bass. If you add a sidechain compressor on the bass as in the mixer example, use `scope: "bus"` and `ids: [5]` to keep its trigger active.
 
 All three analysis tools take `wav` and optional `start_seconds` and `seconds` or 4/4 `tempo_bpm`, `start_bar` and `bars`. Use up to an hour of finalized mono or stereo WAV audio. For a pair, specify the second absolute WAV path as `reference`. Use `reference_start_seconds` to align a different section. Otherwise both start at the same time. Without a duration, the shorter remaining selection determines the comparison length.
 
