@@ -1,0 +1,290 @@
+namespace fl_mcp
+
+// Native note and clip representation. IDs for file channels are internal
+// numbers from fl_project. They can differ from the displayed rack order.
+@derive(Copy)
+priv struct PianoNote {
+    channel: u64
+    at: u64
+    pitch: u64
+    velocity: u64
+    length: u64
+}
+
+@derive(Copy)
+priv struct Placement {
+    pattern: u64
+    track: u64
+    first: u64
+    end: u64
+}
+
+priv struct Score {
+    blocks: std.bytes.Bytes = std.bytes.Bytes.new()
+    labels: std.bytes.Bytes = std.bytes.Bytes.new()
+    sections: std.bytes.Bytes = std.bytes.Bytes.new()
+    titles: Map<u64,str> = Map.new()
+    colors: Map<u64,u64> = Map.new()
+    added: Vec<u64> = []
+    placements: Vec<Placement> = []
+    last_bar: u64 = 0
+}
+
+priv fn shape(obj: std.json.Value, keys: Vec<str>) fails { SongError } {
+    require_song(obj.is_object(), "Each item must be an object")?
+    let count: u64 = 0
+    for key in keys {
+        if obj.get_view(key).is_some() { count += 1 }
+    }
+    require_song(count == obj.len(), "Unknown or duplicate field in this item")?
+}
+
+priv fn bounded(obj: std.json.Value, key: str, max: u64) -> u64 fails { SongError } {
+    let n = unsigned(obj,key)
+    require_song(n >= 1 && n <= max, "Expected $key in 1..$max")?
+    n
+}
+
+priv fn display_name(obj: std.json.Value) -> str fails { SongError } {
+    let name = as_text(obj, "name")
+    require_song(valid_string("name",name), "Supply a printable name of 1 to 64 characters")?
+    name
+}
+
+priv fn read_color(obj: std.json.Value, fallback: u64) -> u64 fails { SongError } {
+    if obj.get_view("color").is_none() { return fallback }
+    let s = as_text(obj,"color")
+    let bad = "Colors must be #RRGGBB"
+    require_song(s.len() == 7 && s.starts_with("#"),bad)?
+    let result: u64 = 0
+    let scale: u64 = 1
+    for i in 0..3 {
+        let val: u64 = 0
+        for j in 0..2 {
+            let c = s.byte(1+2*i+j).to_u64()
+            val *= 16
+            if c >= 48 && c <= 57 { val += c-48 }
+            else if c >= 65 && c <= 70 { val += c-55 }
+            else if c >= 97 && c <= 102 { val += c-87 }
+            else { fail .Invalid(bad) }
+        }
+        result += val*scale
+        scale *= 256
+    }
+    result
+}
+
+priv fn note_ticks(row: std.json.Value, i: u64, ppq: u64) -> u64 fails { SongError } {
+    let v = (row.at(i) ?? .Null).as_f64() ?? -1.0
+    require_song(v >= 0.0 && v <= 16384.0, "Time and length must be 0 to 16384 sixteenth notes")?
+    let ticks = (v * ppq.to_f64() / 4.0).round().to_u64()
+    require_song(i != 4 || v == 0.0 || ticks > 0, "The note is shorter than one tick")?
+    ticks
+}
+
+priv fn note_integer(row: std.json.Value, i: u64, max: u64) -> u64 fails { SongError } {
+    let v = (row.at(i) ?? .Null).as_u64() ?? (max+1)
+    require_song(v <= max, "Note field $i must be an integer from 0 to $max")?
+    v
+}
+
+priv fn decode_notes(p: Project, rows: std.json.Value, id: u64) -> Vec<PianoNote> fails { SongError } {
+    require_song(rows.is_array() && rows.len() >= 1 && rows.len() <= 4096, "Supply 1 to 4096 notes per new pattern")?
+    let notes: Vec<PianoNote> = []
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? .Null
+        require_song(row.is_array() && row.len() == 5, "Expected [channel, step, pitch, velocity, length] in pattern $id")?
+        let channel = note_integer(row,0,16384)?
+        require_song(p.instruments.contains(channel), "Pattern $id references missing or non-instrument file channel $channel. Read fl_project")?
+        let pitch = note_integer(row,2,127)?
+        let velocity = note_integer(row,3,127)?
+        require_song(velocity > 0, "Use note velocities 1..127")?
+        let at = note_ticks(row,1,p.ppq)?
+        let length = note_ticks(row,4,p.ppq)?
+        require_song(length != 0 || at % (p.ppq/4) == 0, "Step sequencer hits must be on the grid. Set a positive length for Piano Roll notes")?
+        require_song(at + std.num.max(length,1) <= 4096*p.ppq, "Note extends beyond 1024 bars")?
+        notes.push(PianoNote { channel, at, pitch, velocity, length })
+    }
+    notes.sort_by { a,b =>
+        if a.at != b.at { a.at.cmp(b.at) }
+        else if a.channel != b.channel { b.channel.cmp(a.channel) }
+        else { a.pitch.cmp(b.pitch) }
+    }
+    for i in 1..notes.len() {
+        let n = notes[i]
+        let prev = notes[i-1]
+        if n.at == prev.at && n.channel == prev.channel {
+            require_song(n.pitch != prev.pitch && n.length > 0 && prev.length > 0, "Duplicate notes or multiple step hits in pattern $id. Use positive lengths and distinct pitches for chords")?
+        }
+    }
+    notes
+}
+
+priv fn note_bytes(notes: Vec<PianoNote>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for n in notes {
+        out.push_u32_le(n.at.to_u32())
+        out.push_u16_le(16384)
+        out.push_u16_le(n.channel.to_u16())
+        out.push_u32_le(n.length.to_u32())
+        out.push_u16_le(n.pitch.to_u16())
+        out.push_u16_le(0)
+        out.push_u32_le(4194424)
+        out.push_byte(64)
+        out.push_byte(n.velocity.to_u8())
+        out.push_u16_le(32896)
+    }
+    out
+}
+
+// Copy the native 24-byte note records to preserve note colour, slides,
+// articulation, fine pitch, panning, velocity and off-grid timing.
+priv fn copy_notes(b: [u8], p: Project, obj: std.json.Value) -> std.bytes.Bytes fails { SongError } {
+    let source = bounded(obj,"from_pattern",999)?
+    require_song(p.playable.contains(source), "from_pattern must be a saved pattern with notes")?
+    let shift = if obj.get_view("transpose").is_some() { field(obj,"transpose").as_i64() ?? 25 } else { 0 }
+    require_song(shift >= -24 && shift <= 24, "transpose must be an integer in -24..24 semitones")?
+    let requested: Set<u64> = Set.new()
+    if obj.get_view("channels").is_some() {
+        let ids = field(obj,"channels")
+        require_song(ids.is_array() && ids.len() >= 1 && ids.len() <= 256, "Supply 1 to 256 file channel IDs")?
+        for i in 0..ids.len() {
+            let ch = note_integer(ids,i,65535)?
+            require_song(p.instruments.contains(ch) && !requested.contains(ch), "Expected distinct file instrument IDs from fl_project")?
+            let _ = requested.insert(ch)
+        }
+    }
+    let kept: Set<u64> = Set.new()
+    let out = std.bytes.Bytes.new()
+    let active = false
+    for i in 0..p.notes_end {
+        let e = p.events[i]
+        if e.code == 65 { active = word(b,e.data) == source }
+        if !active || e.code != 224 { continue }
+        for j in 0..(e.end-e.data)/24 {
+            let at = e.data + j*24
+            let ch = word(b,at+6)
+            if !requested.is_empty() && !requested.contains(ch) { continue }
+            require_song(out.len() < 4096*24, "Too many notes to copy. Split the pattern by file channel")?
+            let _ = kept.insert(ch)
+            out.push_bytes(b[at..at+24])
+            if shift != 0 {
+                let pitch = word(b,at+12).to_i64()+shift
+                require_song(pitch >= 0 && pitch <= 127, "Transposed note is outside MIDI pitch range")?
+                let pitch_at = out.len()-12
+                out.put_u16_le(pitch_at,pitch.to_u16())
+            }
+        }
+    }
+    require_song(!out.is_empty() && kept.len() >= requested.len(), "No notes for one or more requested channels in pattern $source")?
+    out
+}
+
+priv fn score_patterns(b: [u8], p: Project, patterns: std.json.Value, mut score: Score) fails { SongError } {
+    for i in 0..patterns.len() {
+        let obj = patterns.at(i) ?? .Null
+        let copy = obj.get_view("from_pattern").is_some()
+        if copy { shape(obj,["pattern","name","color","from_pattern","channels","transpose"])? }
+        else { shape(obj,["pattern","name","color","notes"])? }
+        let id = bounded(obj,"pattern",999)?
+        require_song(!p.patterns.contains(id) && !score.added.contains(id), "Pattern $id already exists. Pick an unused number")?
+        let name = display_name(obj)?
+        let color = read_color(obj, 8421504)?
+        let notes = if copy { copy_notes(b,p,obj)? } else { note_bytes(decode_notes(p,field(obj,"notes"),id)?) }
+        score.added.push(id)
+        emit_number(mut score.blocks,65,id)
+        emit_data(mut score.blocks,224,notes)
+        emit_number(mut score.labels,65,id)
+        emit_text(mut score.labels,193,name)
+        emit_number(mut score.labels,150,color)
+        emit_number(mut score.labels,157,4294967295)
+        emit_number(mut score.labels,158,4294967295)
+        emit_number(mut score.labels,164,0)
+        emit_number(mut score.labels,52,0)
+        emit_number(mut score.labels,171,0)
+    }
+}
+
+priv fn score_clips(p: Project, clips: std.json.Value, mut score: Score) fails { SongError } {
+    require_song(clips.is_array() && clips.len() >= 1 && clips.len() <= 2048, "Supply 1 to 2048 clip placements")?
+    let used: Set<u64> = Set.new()
+    for i in 0..clips.len() {
+        let obj = clips.at(i) ?? .Null
+        shape(obj,["pattern","track","bar","bars","repeat"])?
+        let pattern = bounded(obj,"pattern",999)?
+        require_song(score.added.contains(pattern) || p.playable.contains(pattern), "Clip references missing or empty pattern $pattern")?
+        let track = bounded(obj,"track",500)?
+        let start = bounded(obj,"bar",4096)?
+        let length = bounded(obj,"bars",1024)?
+        let count = if obj.get_view("repeat").is_some() { bounded(obj,"repeat",256)? } else { 1 }
+        require_song(start - 1 + length * count <= 4096 && score.placements.len()+count <= 8192, "Limit is 4096 bars and 8192 expanded clips")?
+        let _ = used.insert(pattern)
+        for j in 0..count {
+            let first = start+j*length
+            let end = first + length
+            score.last_bar = std.num.max(score.last_bar,end-1)
+            score.placements.push(Placement { pattern, track, first, end })
+        }
+    }
+    for id in score.added { require_song(used.contains(id), "New pattern $id has no Playlist clip")? }
+    score.placements.sort_by { a,b =>
+        if a.first != b.first { a.first.cmp(b.first) } else { a.track.cmp(b.track) }
+    }
+    let next: Map<u64,u64> = Map.new()
+    for c in score.placements {
+        let available = next.lookup(c.track) ?? 1
+        require_song(c.first >= available, "Clips overlap on Playlist track ${c.track} at bar ${c.first}")?
+        next.insert(c.track,c.end)
+    }
+}
+
+priv fn build_score(b: [u8], p: Project, args: std.json.Value) -> Score fails { SongError } {
+    require_song(p.beats == 4 && p.unit == 4, "Arrangement writing currently requires a 4/4 base meter")?
+    let score = Score {}
+    score_patterns(b,p,field(args,"patterns"),mut score)?
+    score_clips(p,field(args,"clips"),mut score)?
+    let tracks = field(args,"tracks")
+    for i in 0..tracks.len() {
+        let obj = tracks.at(i) ?? .Null
+        shape(obj,["track","name","color"])?
+        let n = bounded(obj,"track",500)?
+        require_song(!score.titles.contains(n), "Duplicate Playlist track $n")?
+        score.titles.insert(n,display_name(obj)?)
+        if obj.get_view("color").is_some() {
+            score.colors.insert(n,read_color(obj,5656904)?)
+        }
+    }
+    let sections = field(args,"sections")
+    let prev: u64 = 0
+    for i in 0..sections.len() {
+        let obj = sections.at(i) ?? .Null
+        shape(obj,["bar","name"])?
+        let bar = bounded(obj,"bar",score.last_bar)?
+        require_song(bar > prev, "Section markers must be in strictly increasing bar order")?
+        prev = bar
+        emit_number(mut score.sections,148,(bar-1)*p.ppq*4)
+        emit_number(mut score.sections,33,4)
+        emit_number(mut score.sections,34,4)
+        emit_number(mut score.sections,46,0)
+        emit_number(mut score.sections,45,0)
+        emit_number(mut score.sections,168,0)
+        emit_number(mut score.sections,101,0)
+        emit_text(mut score.sections,205,display_name(obj)?)
+    }
+    score
+}
+
+test "notes preserve step velocity and support simultaneous Piano Roll notes" {
+    let p = Project { ppq: 96, instruments: [4,5] }
+    let input = std.json.Value.parse("[[5,1.5,68,84,2.5],[5,1.5,72,67,2.5],[4,0,65,100,0]]")?
+    let b = note_bytes(decode_notes(p,input,2)?)
+    assert b.len() == 72 && b.view_of()[21] == 100
+    assert dword(b,24) == 36 && word(b,30) == 5 && dword(b,32) == 60
+}
+
+test "bars expand into ordered non-overlapping clips" {
+    let p = Project { ppq: 96, beats: 4, unit: 4, playable: [1] }
+    let input = std.json.Value.parse(r#"{"clips":[{"bar":1,"track":1,"pattern":1,"bars":1,"repeat":4}]}"#)?
+    let score = build_score(b"",p,input)?
+    assert score.last_bar == 4 && score.placements.len() == 4
+}

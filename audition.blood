@@ -1,0 +1,274 @@
+namespace fl_mcp
+
+extern service AudioIO {
+    fn meter(source: [u8], reference: [u8], settings: [f64], mut report: [u8], mut sound: [u8]) -> i32 = "fl_meter"
+    fn process(source: [u8], destination: [u8], project: [u8], settings: [f64],
+        mut report: [u8], mut sound: [u8]) -> i32 = "fl_audio_process"
+}
+
+priv struct Audition {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    tempo: f64 = 0.0
+    warmup: u64 = 0
+    expected: f64 = 0.0
+    onset: f64 = -1.0
+    fingerprint: str = ""
+    edit_token: str = ""
+}
+
+priv struct AudioReply {
+    report: str
+    audio: str
+}
+
+priv fn pattern_copy(b: [u8], p: Project, args: std.json.Value) -> std.bytes.Bytes fails { SongError } {
+    let id = unsigned(args,"pattern")
+    let length = unsigned(args,"pattern_bars")
+    let count = field(args,"repeat").as_u64() ?? 1
+    let clip = "{\"pattern\":$id,\"track\":1,\"bar\":1,\"bars\":$length,\"repeat\":$count}"
+    let layout = std.json.Value.parse("{\"clips\":[$clip]}") ?? .Null
+    let score = build_score(b,p,layout)?
+    render_project(b,p,score,"Audition",p.tempo)?
+}
+
+// Predict the first scheduled attack on the common untrimmed pattern clips.
+// This is a signal check, not proof that every individual instrument loaded.
+priv fn first_notes(b: [u8], p: Project, bus: bool) -> Map<u64,u64> fails { SongError } {
+    let starts: Map<u64,u64> = Map.new()
+    let muted: Set<u64> = Set.new()
+    let silent: Set<u64> = Set.new()
+    if bus {
+        let desk = mixer_data(b,p)?
+        for insert in 1..desk.count {
+            if !reachable(desk,insert,0,true) { let _ = silent.insert(insert) }
+        }
+    }
+    let ch: u64 = 65536
+    for i in p.notes_end..p.first_arr {
+        let e = p.events[i]
+        if e.code == 64 { ch=word(b,e.data) }
+        if e.code == 0 && b[e.data] == 0 { let _ = muted.insert(ch) }
+        if e.code == 104 && silent.contains(word(b,e.data)) { let _ = muted.insert(ch) }
+        if e.code == 22 && silent.contains(b[e.data].to_u64()) { let _ = muted.insert(ch) }
+    }
+    let pattern: u64 = 0
+    for i in 0..p.notes_end {
+        let e = p.events[i]
+        if e.code == 65 { pattern = word(b,e.data) }
+        if e.code != 224 || e.end == e.data { continue }
+        let first = std.u64.MAX
+        for j in 0..(e.end-e.data)/24 {
+            let at = e.data+j*24
+            if b[at+21] != 0 && !muted.contains(word(b,at+6)) { first = std.num.min(first,dword(b,at)) }
+        }
+        if first != std.u64.MAX { starts.insert(pattern,first) }
+    }
+    starts
+}
+
+priv fn prepare_render(move b: std.bytes.Bytes, p: Project, warmup: u64, digest: str, bus: bool) -> Audition fails { SongError } {
+    require_song(p.beats == 4 && p.unit == 4 && p.tempo >= 20000 && p.tempo <= 300000,
+        "Rendering requires a saved 4/4 project at 20–300 BPM. For other timing, use fl_listen on a WAV")?
+    let shift = warmup*p.ppq*4
+    let e = p.events[p.active_clips]
+    let n = (e.end-e.data)/88
+    require_song(n > 0 && n <= 65536, "Choose a Playlist containing clips or supply pattern and pattern_bars for a saved loop")?
+    let notes = first_notes(b,p,bus)?
+    let first = std.u64.MAX
+    let last: u64 = 0
+    // Starting the CLI immediately can outrun asynchronous instrument loading.
+    // Move the selected Playlist in memory only. Audio is cut back to bar one.
+    for i in 0..n {
+        let at = e.data+88*i
+        let pos = dword(b,at)
+        let duration = dword(b,at+8)
+        require_song(pos + shift + duration <= 4294967295, "Clip exceeds the supported timeline")?
+        last = std.num.max(last,pos+duration)
+        let item = word(b,at+6)
+        let base = word(b,at+4)
+        if item > base && dword(b,at+24) == 0 && (word(b,at+18)/8192)%2 == 0 {
+            let when = notes.lookup(item-base) ?? std.u64.MAX
+            if when < duration { first = std.num.min(first,pos+when) }
+        }
+        b.put_u32_le(at,(pos+shift).to_u32())
+    }
+    for i in 0..p.first_arr {
+        let event = p.events[i]
+        // The transport event is two bytes, identifier 9 followed by Song mode 1.
+        if event.code == 9 { b.put_u16_le(event.start,0x0109) }
+    }
+    for i in p.active_start..p.active_end {
+        let event = p.events[i]
+        if event.code != 148 { continue }
+        let marker = dword(b,event.data)
+        require_song(marker%16777216 + shift < 16777216, "Marker exceeds render range. Reduce warmup_bars")?
+        b.put_u32_le(event.data,(marker+shift).to_u32())
+    }
+    let per_tick = 60000.0 / (p.tempo*p.ppq).to_f64()
+    let seconds = last.to_f64()*per_tick
+    require_song(seconds > 0.0 && seconds <= 1800.0, "Render a nonempty project up to 30 minutes long")?
+    let onset = if first == std.u64.MAX { -1.0 } else { first.to_f64()*per_tick }
+    Audition { data: move b, tempo: p.tempo.to_f64()/1000.0, warmup, expected: seconds, onset, fingerprint: digest.clone() }
+}
+
+priv fn load_audition(path: str, args: std.json.Value) -> Audition needs { ProjectIO } fails { SongError } {
+    let b = load_project(path)?
+    let p = parse_project(b)?
+    let digest = revision(b,b"")?
+    require_song(!has_arg(args,"expected_sha256") || as_text(args,"expected_sha256") == digest,
+        "The saved FLP differs from the inspected revision. Read fl_project before rendering it")?
+    let token = ""
+    if has_arg(args,"operations") || has_arg(args,"edits_file") {
+        let edit = edit_program(b,args)?
+        token = edit.preview.clone()
+        let data = edit.data.view_of()
+        let replacement = std.bytes.Bytes.with_capacity(data.len())
+        replacement.push_bytes(data)
+        b = move replacement
+        p = parse_project(b)?
+    }
+    let default_bars: u64 = if p.tempo <= 80000 { 32 } else if p.tempo > 180000 { 96 } else { 64 }
+    let warmup = field(args,"warmup_bars").as_u64() ?? default_bars
+    if has_arg(args,"scope") { stem_filter(mut b,p,args)? }
+    if has_arg(args,"pattern") {
+        let single = pattern_copy(b,p,args)?
+        let isolated = parse_project(single)?
+        let plan = prepare_render(move single,isolated,warmup,digest,as_text(args,"scope") == "bus")?
+        plan.edit_token = move token
+        return plan
+    }
+    let plan = prepare_render(move b,p,warmup,digest,as_text(args,"scope") == "bus")?
+    plan.edit_token = move token
+    plan
+}
+
+priv fn audio_settings(name: str, a: std.json.Value, plan: Audition) -> Vec<f64> fails { SongError } {
+    let bar = if plan.tempo > 0.0 { 240.0/plan.tempo } else { 0.0 }
+    let start = if has_arg(a,"start_bar") { (unsigned(a,"start_bar")-1).to_f64()*bar }
+        else { field(a,"start_seconds").as_f64() ?? 0.0 }
+    let length = if has_arg(a,"bars") { unsigned(a,"bars").to_f64()*bar }
+        else { field(a,"seconds").as_f64() ?? 0.0 }
+    let end = if length > 0.0 { start+length } else { 0.0 }
+    let attach = name != "fl_analyze_audio" && (field(a,"include_audio").as_bool() ?? true)
+    let window = if has_arg(a,"window_bars") { unsigned(a,"window_bars").to_f64()*bar }
+        else if name == "fl_analyze_audio" { field(a,"window_seconds").as_f64() ?? -1.0 } else { 0.0 }
+    if render_tool(name) {
+        require_song(start < plan.expected && (!has_arg(a,"bars") || end <= plan.expected+0.001),
+            "Range starts past the music or exceeds the selected Playlist. Check the bar count with fl_project")?
+    }
+    let cap = name == "fl_listen" && length == 0.0
+    [plan.warmup.to_f64()*bar, start, end, plan.expected, if attach { 1.0 } else { 0.0 }, window,
+        if cap { 1.0 } else { 0.0 }, plan.onset, plan.tempo]
+}
+
+priv fn signal_warnings(metrics: str) -> str {
+    let info = std.json.Value.parse(metrics) ?? .Null
+    let notes: Vec<str> = []
+    if !(field(info,"signal_at_opening").as_bool() ?? true) {
+        notes.push(quote("No signal above -60 dBFS around the first scheduled note. Verify muted tracks, plugin loading and sample paths. Try a longer warmup_bars or compare a manual export."))
+    }
+    if field(info,"silent").as_bool() ?? false {
+        notes.push(quote("This selection contains only digital silence."))
+    } else if field(info,"below_minus_60_dbfs").as_bool() ?? false {
+        notes.push(quote("The entire selection is below -60 dBFS."))
+    }
+    if unsigned(info,"over_full_scale_samples") > 0 {
+        notes.push(quote("Samples exceed 0 dBFS. Check gain before fixed-point export."))
+    } else if unsigned(info,"full_scale_samples") > 0 {
+        notes.push(quote("Samples reach full scale. Listen for clipping."))
+    }
+    if (field(info,"stereo_correlation").as_f64() ?? 0.0) < -0.1 {
+        notes.push(quote("Negative stereo correlation. Check for cancellation in mono."))
+    }
+    if (field(info,"max_dc_offset").as_f64() ?? 0.0) > 0.01 {
+        notes.push(quote("The selection has a mean offset above 1% of full scale. Check a longer passage before correcting DC."))
+    }
+    if (field(info,"channels").as_u64() ?? 0) == 2 && !(field(info,"silent").as_bool() ?? false)
+        && (field(info,"left_rms_dbfs").as_f64().is_none() || field(info,"right_rms_dbfs").as_f64().is_none()) {
+        notes.push(quote("One stereo channel is silent. Check panning and routing."))
+    }
+    list_json(notes)
+}
+
+priv fn audio_call(name: str, a: std.json.Value, offline: bool) -> AudioReply needs { ProjectIO, AudioIO } fails { SongError } {
+    if meter_tool(name) { return meter_audio(name,a)? }
+    let render = render_tool(name)
+    require_song(!render || !offline, "Launching FL Studio is disabled in --offline mode. Use fl_listen on an existing WAV")?
+    let source = as_text(a,if render { "source" } else { "wav" })
+    let destination = as_text(a,"destination")
+    let plan = if render { load_audition(source,a)? } else { Audition { tempo: field(a,"tempo_bpm").as_f64() ?? 0.0 } }
+    let settings = audio_settings(name,a,plan)?
+    let report = std.bytes.Bytes.zeroed(98304)
+    let cap: u64 = if settings[4] == 1.0 { 768044 } else { 0 }
+    let sound = std.bytes.Bytes.zeroed(cap)
+    let rc = AudioIO.process(source,destination,plan.data,settings,
+        mut report.slice_mut(0,98304),mut sound.slice_mut(0,cap))
+    require_song(rc > 0,audio_problem(rc))?
+    report.resize(rc.to_u64(),0)
+    let metrics = report.to_str() ?? ""
+    let result = "{\"source\":${quote(source)},\"written\":${!destination.is_empty()}"
+    if !destination.is_empty() { result.push(",\"destination\":${quote(destination)}") }
+    if plan.tempo > 0.0 { result.push(",\"tempo_bpm\":${plan.tempo}") }
+    if render {
+        if !plan.edit_token.is_empty() { result.push(",\"preview_id\":${quote(plan.edit_token)}") }
+        if has_arg(a,"scope") { result.push(",\"scope\":${quote(as_text(a,"scope"))},\"ids\":${field(a,"ids").encode()}") }
+        result.push(",\"source_sha256\":${quote(plan.fingerprint)},\"warmup_bars\":${plan.warmup},\"nominal_seconds\":${plan.expected}")
+        if has_arg(a,"pattern") { result.push(",\"pattern\":${unsigned(a,"pattern")}") }
+    }
+    result.push(",\"warnings\":${signal_warnings(metrics)},\"audio\":$metrics}")
+    let encoded = if cap == 0 { "" } else {
+        let n = dword(sound,4)+8
+        require_song(n >= 44 && n <= cap,"Incomplete audio preview")?
+        audio_base64(sound.view_of()[0..n])
+    }
+    AudioReply { report: move result, audio: move encoded }
+}
+
+test "audio range uses absolute bar positions and first bar is one" {
+    let a = std.json.Value.parse(r#"{"start_bar":9,"bars":4,"tempo_bpm":130}"#)?
+    let s = audio_settings("fl_listen",a,Audition { tempo: 130.0 })?
+    assert s[1] == 8.0*240.0/130.0
+    assert s[2] == 12.0*240.0/130.0
+    assert s[4] == 1.0 && s[6] == 0.0
+}
+
+test "render only shifts the chosen Playlist and records the first note time" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"FLhd\x06\x00\x00\x00\x00\x00\x01\x00\x60\x00FLdt\x00\x00\x00\x00")
+    emit_data(mut b,199,b"26.2.3.5744\x00")
+    emit_number(mut b,169,15)
+    emit_number(mut b,156,120000)
+    emit_number(mut b,9,0)
+    emit_number(mut b,17,4)
+    emit_number(mut b,18,4)
+    emit_number(mut b,65,1)
+    emit_data(mut b,224,note_bytes([PianoNote { channel: 0, at: 48, pitch: 60, velocity: 95, length: 12 }]))
+    emit_number(mut b,64,0)
+    emit_number(mut b,21,0)
+    let p = Project { ppq: 96, beats: 4, unit: 4, playable: [1] }
+    let args = std.json.Value.parse(r#"{"clips":[{"pattern":1,"track":1,"bar":1,"bars":2}],"sections":[{"bar":1,"name":"A"}]}"#)?
+    let score = build_score(b,p,args)?
+    emit_arrangement(mut b,p,score,"Original")
+    let len = (b.len()-22).to_u32()
+    b.put_u32_le(18,len)
+    let original = parse_project(b)?
+    assert !original.song_mode
+    let input = std.json.Value.parse(r#"{"pattern":1,"pattern_bars":1,"repeat":4}"#)?
+    let isolated = pattern_copy(b,original,input)?
+    let parsed = parse_project(isolated)?
+    let copy = prepare_render(move isolated,parsed,64,"test",false)?
+    let after = parse_project(copy.data)?
+    assert after.song_mode && after.arrangements.len() == 2
+    assert copy.expected == 8.0 && copy.onset == 0.25
+    assert dword(copy.data,after.events[after.active_clips].data) == 64*384
+    assert dword(copy.data,after.events[original.active_clips].data) == 0
+    let song = prepare_render(move b,original,32,"test",false)?
+    assert dword(song.data,original.events[original.active_clips+1].data) == 32*384
+    assert song.expected == 4.0
+}
+
+test "warn for a delayed startup, silent channels, clipping and phase cancellation" {
+    let s = signal_warnings(r#"{"signal_at_opening":false,"channels":2,"left_rms_dbfs":null,"right_rms_dbfs":-20.3,"full_scale_samples":7,"stereo_correlation":-0.4}"#)
+    assert s.contains("first scheduled note") && s.contains("channel is silent")
+    assert s.contains("full scale") && s.contains("mono")
+}

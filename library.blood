@@ -1,0 +1,29 @@
+namespace fl_mcp
+
+priv fn library(a: std.json.Value) -> str needs { ProjectIO } fails { SongError } {
+    let kind = as_text(a,"kind")
+    let kinds = ["all","instrument","effect","sample","installed"]
+    let category: i32 = if kind.is_empty() { 0 } else { -1 }
+    for i in 0..kinds.len() { if kind == kinds[i] { category = i.to_i32() } }
+    require_song(category >= 0,"Expected instrument, effect, sample, installed or all")?
+    let limit = field(a,"limit").as_u64() ?? 16
+    let offset = unsigned(a,"start")
+    let rows: Vec<str> = []
+    let data = std.bytes.Bytes.zeroed(66000)
+    let n = ProjectIO.catalog(as_text(a,"query"),category,offset.to_i32(),limit.to_i32(),mut data.slice_mut(0,66000))
+    require_song(n > 0 && n <= 66000,"Could not read FL Studio sound library")?
+    let d = data.view_of()
+    let first: u64 = 1
+    for i in 1..n.to_u64() {
+        if d[i] != 10 { continue }
+        require_song(i > first+2 && d[first] >= 49 && d[first] <= 52,"Invalid library entry")?
+        let k = d[first].to_u64()-48
+        let root = if d[first+1] == 70 { "factory" } else if d[first+1] == 83 { "system" } else { "user" }
+        let path = std.text.from_utf8_slice(d[first+2..i]) ?? ""
+        first = i+1
+        if path.is_empty() { continue }
+        rows.push("{\"kind\":${quote(kinds[k])},\"library\":${quote(root)},\"path\":${quote(path)},\"browse_only\":${k == 4}}")
+    }
+    let next = if d[0] == 1 { "${offset+limit}" } else { "null" }
+    "{\"items\":${list_json(rows)},\"start\":$offset,\"next_start\":$next,\"scan_limit_reached\":${d[0] == 2}}"
+}

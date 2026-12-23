@@ -1,0 +1,140 @@
+namespace fl_mcp
+
+priv fn list_json(rows: Vec<str>) -> str {
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn note_summary(b: [u8], at: u64, ppq: u64) -> str {
+    let ch = word(b,at+6)
+    let step = dword(b,at).to_f64() * 4.0 / ppq.to_f64()
+    let pitch = word(b,at+12)
+    let vel = b[at+21]
+    let length = dword(b,at+8).to_f64() * 4.0 / ppq.to_f64()
+    "[$ch,$step,$pitch,$vel,$length]"
+}
+
+priv fn clip_summary(b: [u8], at: u64, ticks: u64) -> str {
+    let pos = dword(b,at)
+    let duration = dword(b,at+8)
+    let track = 500 - word(b,at+12).to_i64()
+    let item = word(b,at+6)
+    let base = word(b,at+4)
+    let target = if item > base { "\"pattern\":${item-base}" } else { "\"channel\":$item" }
+    let muted = (word(b,at+18) / 8192) % 2 == 1
+    let bar = pos.to_f64()/ticks.to_f64() + 1.0
+    let bars = duration.to_f64()/ticks.to_f64()
+    "{$target,\"track\":$track,\"bar\":$bar,\"bars\":$bars,\"muted\":$muted}"
+}
+
+priv fn summarize(b: [u8], p: Project, args: std.json.Value, default_limit: u64) -> str fails { SongError } {
+    let ticks = p.ppq * 4
+    let first = unsigned(args,"start")
+    let limit = field(args,"limit").as_u64() ?? default_limit
+    let wanted = unsigned(args,"pattern")
+    require_song(wanted == 0 || p.patterns.contains(wanted), "Pattern not found in saved project")?
+    let channel_rows: Vec<str> = []
+    let notes: Vec<str> = []
+    let names: Map<u64,str> = Map.new()
+    let counts: Map<u64,u64> = Map.new()
+    let id: u64 = 0
+    let channel: u64 = 65536
+    let plugin = ""
+    let channel_name = ""
+    let channel_type: u64 = 0
+    let details = ""
+    let note_details: Vec<str> = []
+    for i in 0..=p.first_arr {
+        let e = p.events[i]
+        if e.code == 65 || e.code == 64 || e.code == 99 {
+            if channel != 65536 {
+                channel_rows.push("{\"channel\":$channel,\"name\":${quote(channel_name)},\"plugin\":${quote(plugin)},\"type\":$channel_type$details}")
+                details = ""
+                channel = 65536
+                plugin = ""
+                channel_name = ""
+            }
+        }
+        if e.code == 64 { channel = word(b,e.data) }
+        else if e.code == 21 { channel_type = b[e.data].to_u64() }
+        else if e.code == 201 && channel != 65536 { plugin = event_text(b,e) }
+        else if e.code == 203 && channel != 65536 { channel_name = event_text(b,e) }
+        else if e.code == 104 && channel != 65536 { details.push(",\"mixer_track\":${word(b,e.data)}") }
+        else if e.code == 22 && channel != 65536 { details.push(",\"mixer_track\":${b[e.data]}") }
+        else if e.code == 0 && channel != 65536 { details.push(",\"enabled\":${b[e.data] != 0}") }
+        else if e.code == 196 && channel != 65536 { details.push(",\"sample\":${quote(event_text(b,e))}") }
+        else if e.code == 234 && channel != 65536 && e.end-e.data >= 21 {
+            details.push(",\"automation_points\":${dword(b,e.data+17)}")
+        }
+        else if e.code == 65 { id = word(b,e.data) }
+        else if e.code == 193 { names.insert(id, event_text(b,e)) }
+        else if e.code == 224 {
+            let count = (e.end-e.data)/24
+            counts.insert(id, count)
+            if wanted == id && first < count {
+                for j in first..std.num.min(count,first+limit) {
+                    notes.push(note_summary(b, e.data+24*j, p.ppq))
+                    let at = e.data + 24*j
+                    let slide = word(b,at+4) / 8 % 2 == 1
+                    let cents = (b[at+16].to_i64() - 120) * 10
+                    note_details.push("{\"index\":$j,\"slide\":$slide,\"fine_cents\":$cents,\"pan\":${b[at+20]},\"tick\":${dword(b,at)}}")
+                }
+            }
+        }
+    }
+    let patterns: Vec<str> = []
+    for n in p.patterns {
+        let name = names.lookup(n) ?? "Pattern $n"
+        let hits = counts.lookup(n) ?? 0
+        patterns.push("{\"pattern\":$n,\"name\":${quote(name)},\"note_count\":$hits}")
+    }
+    let active_name = ""
+    let markers: Vec<str> = []
+    let tracks: Vec<str> = []
+    let track: u64 = 0
+    let position: u64 = 0
+    for i in p.active_start..p.active_end {
+        let e = p.events[i]
+        if e.code == 241 { active_name = event_text(b,e) }
+        else if e.code == 148 { position = dword(b,e.data) }
+        else if e.code == 205 && markers.len() < 512 {
+            let bar = (position%16777216).to_f64()/ticks.to_f64() + 1.0
+            markers.push("{\"bar\":$bar,\"name\":${quote(event_text(b,e))},\"type\":${position/16777216}}")
+        } else if e.code == 238 { track += 1 }
+        else if e.code == 239 && tracks.len() < 500 {
+            tracks.push("{\"track\":$track,\"name\":${quote(event_text(b,e))}}")
+        }
+    }
+    let playlist = p.events[p.active_clips]
+    let total = (playlist.end-playlist.data)/88
+    let clips: Vec<str> = []
+    let last: u64 = 0
+    for i in 0..total {
+        let at = playlist.data + 88*i
+        last = std.num.max(last, dword(b,at)+dword(b,at+8))
+        if i >= first && i < first+limit { clips.push(clip_summary(b,at,ticks)) }
+    }
+    let duration = last.to_f64() * 60000.0 / p.ppq.to_f64() / p.tempo.to_f64()
+    let summary = "\"fl_version\":${quote(p.version)},\"ppq\":${p.ppq},\"tempo_bpm\":${p.tempo.to_f64()/1000.0},"
+    summary.push("\"meter\":[${p.beats},${p.unit}],\"song_mode\":${p.song_mode},\"arrangement\":${quote(active_name)},\"arrangement_count\":${p.arrangements.len()},")
+    summary.push("\"bars_4_4\":${last.to_f64()/ticks.to_f64()},\"seconds_at_initial_tempo\":$duration,\"channels\":${list_json(channel_rows)},")
+    summary.push("\"patterns\":${list_json(patterns)},\"tracks\":${list_json(tracks)},\"sections\":${list_json(markers)},")
+    summary.push("\"clip_count\":$total,\"clips\":${list_json(clips)},\"start\":$first")
+    if wanted != 0 { summary.push(",\"pattern\":$wanted,\"notes\":${list_json(notes)},\"note_details\":${list_json(note_details)}") }
+    summary
+}
+
+priv fn project_call(name: str, args: std.json.Value) -> str needs { ProjectIO } fails { SongError } {
+    if name == "fl_library" { return library(args)? }
+    if name == "fl_edit_guide" { return edit_guide() }
+    if name == "fl_preview_edit" || name == "fl_write_edit" { return edit_call(args,name == "fl_write_edit")? }
+    let path = as_text(args,"source")
+    let b = load_project(path)?
+    let p = parse_project(b)?
+    if name == "fl_saved_mixer" { return saved_mixer(b,p,args)? }
+    if name == "fl_automation" { return curve_view(b,p,args)? }
+    if name == "fl_project" {
+        let digest = revision(b,b"")?
+        return "{\"source\":${quote(path)},\"source_sha256\":${quote(digest)},${summarize(b,p,args,64)?}}"
+    }
+    arrange_copy(path,b,p,args,name == "fl_write_arrangement")?
+}

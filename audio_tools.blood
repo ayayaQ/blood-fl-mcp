@@ -1,0 +1,111 @@
+namespace fl_mcp
+
+// FLP rendering starts a separate, fixed FL Studio executable. Listening and
+// measurement operate on an existing WAV without launching FL or using MIDI.
+priv fn audio_tool(name: str) -> bool {
+    render_tool(name) || meter_tool(name) || name == "fl_listen" || name == "fl_analyze_audio"
+}
+
+priv fn render_tool(name: str) -> bool {
+    name == "fl_render_audio" || name == "fl_render_stem" || name == "fl_audition_edit"
+}
+
+priv fn audio_args(render: bool, analyze: bool) -> Vec<Arg> {
+    let file = if render {
+        words("source", "Absolute path to a trusted saved FL Studio 26 project. FL loads the plugins in a private copy. Live unsaved edits are excluded.",true)
+    } else {
+        words("wav", "Absolute path to an existing mono/stereo PCM or float .wav export.",true)
+    }
+    let args = [
+        file, int_arg("start_bar",1,4096,false), int_arg("bars",1,4096,false),
+        real_arg("start_seconds",0,86400,false), real_arg("seconds",0,86400,false),
+    ]
+    if render {
+        args.push(words("expected_sha256","Optional source_sha256 from fl_project. Refuses to render a different saved revision.",false))
+        args.push(int_arg("pattern",1,999,false))
+        args.push(int_arg("pattern_bars",1,1024,false))
+        args.push(int_arg("repeat",1,256,false))
+        args.push(int_arg("warmup_bars",0,128,false))
+        args.push(flag("include_audio"))
+    } else {
+        args.push(real_arg("tempo_bpm",20,300,false))
+    }
+    if analyze {
+        args.push(real_arg("window_seconds",0,86400,false))
+        args.push(int_arg("window_bars",1,4096,false))
+    } else {
+        args.push(words("destination","Optional unused absolute .wav path. Saves the selected range at the original rate and precision. Never overwrites.",false))
+    }
+    args
+}
+
+priv fn has_arg(args: std.json.Value, key: str) -> bool {
+    args.get_view(key).is_some()
+}
+
+priv fn validate_audio(name: str, a: std.json.Value) -> str {
+    let bars = has_arg(a,"start_bar") || has_arg(a,"bars")
+    let seconds = has_arg(a,"start_seconds") || has_arg(a,"seconds")
+    if bars && seconds { return "Select a range in bars or seconds, never both" }
+    if has_arg(a,"window_seconds") && has_arg(a,"window_bars") { return "Choose one window size" }
+    if !render_tool(name) && (bars || has_arg(a,"window_bars")) && !has_arg(a,"tempo_bpm") {
+        return "WAV bar selection requires tempo_bpm for a constant 4/4 grid. Otherwise use seconds"
+    }
+    for key in ["seconds","window_seconds"] {
+        if has_arg(a,key) && (field(a,key).as_f64() ?? 0.0) < 0.01 { return "$key must be at least 0.01" }
+    }
+    if render_tool(name) {
+        if has_arg(a,"pattern") != has_arg(a,"pattern_bars") || (has_arg(a,"repeat") && !has_arg(a,"pattern")) {
+            return "For an isolated loop supply both pattern and pattern_bars. repeat is optional"
+        }
+        if !(field(a,"include_audio").as_bool() ?? true) && !has_arg(a,"destination") {
+            return "Supply a new WAV destination to render without inline audio"
+        }
+    }
+    ""
+}
+
+priv fn audio_problem(code: i32) -> str {
+    if code == -1 { return "Expected a finalized regular RIFF/WAVE file up to 1 GiB. Check the absolute .wav path and avoid symlinks" }
+    if code == -2 { return "Use mono/stereo signed PCM 16, 24 or 32 bit, or float32 WAV at 8–192 kHz" }
+    if code == -3 { return "The selected range exceeds the audio. Check tempo and duration, or select a shorter range" }
+    if code == -4 { return "Audio contains invalid or non-finite samples" }
+    if code == -5 { return "The WAV destination exists. Choose an unused path" }
+    if code == -6 { return "Cannot create the new WAV. Check the destination directory and free space" }
+    if code == -7 { return "Audio changed during analysis. Wait for the render to finish and read again" }
+    if code == -8 { return "Could not convert the listening preview. Export the WAV with include_audio=false or use fl_analyze_audio" }
+    if code == -9 { return "Over 256 analysis windows. Use larger windows or a shorter range" }
+    if code == -10 { return "Cannot stage FL Studio's private render copy. Check the temporary directory" }
+    if code == -11 { return "Cannot launch /Applications/FL Studio 2026.app. Use fl_listen with an existing WAV" }
+    if code == -12 { return "FL Studio did not finish the render in 45 seconds. Check for unavailable samples or plugins, or use fl_listen on a manual export" }
+    if code == -13 { return "Render was shorter than the expected Playlist or incomplete. Check tempo changes, selections and plugins. Use a manual WAV for variable timing" }
+    if code == -14 { return "Render exceeds 1 GiB. Use a shorter project or a manual excerpt" }
+    if code == -16 { return "Another Blood FL render is in progress. Wait for it to finish" }
+    if code == -17 { return "Masking requires time-aligned stems with the same sample rate" }
+    if code == -18 { return "Measurement exceeds the one-hour or memory limit. Choose a shorter section" }
+    "Audio processing failed"
+}
+
+priv fn audio_base64(data: [u8]) -> str {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let encoded = std.bytes.Bytes.with_capacity(((data.len()+2)/3)*4)
+    let i: u64 = 0
+    while i < data.len() {
+        let a = data[i].to_u64()
+        let b = if i+1 < data.len() { data[i+1].to_u64() } else { 0 }
+        let c = if i+2 < data.len() { data[i+2].to_u64() } else { 0 }
+        encoded.push_byte(alphabet[a/4])
+        encoded.push_byte(alphabet[(a%4)*16 + b/16])
+        encoded.push_byte(if i+1 < data.len() { alphabet[(b%16)*4 + c/64] } else { 61 })
+        encoded.push_byte(if i+2 < data.len() { alphabet[c%64] } else { 61 })
+        i += 3
+    }
+    encoded.to_str() ?? ""
+}
+
+test "MCP audio block uses unwrapped base64 with the correct padding" {
+    assert audio_base64(b"") == ""
+    assert audio_base64(b"RIFF") == "UklGRg=="
+    assert audio_base64(b"\xff\xfe") == "//4="
+    assert audio_base64(b"\x00\x00\x00") == "AAAA"
+}

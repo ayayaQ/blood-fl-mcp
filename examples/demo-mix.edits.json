@@ -1,0 +1,7 @@
+[
+  {"op": "route", "sources": [1, 2, 3, 4], "insert": 7, "mode": "bus"},
+  {"op": "mix", "insert": 7, "name": "Drum bus", "volume": 0.76},
+  {"op": "mix", "insert": 3, "name": "Hi-hat", "pan": 0.14, "volume": 0.61},
+  {"op": "mix", "insert": 5, "name": "Bass", "volume": 0.72},
+  {"op": "mix", "insert": 6, "name": "Keys", "volume": 0.68}
+]

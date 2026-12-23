@@ -1,0 +1,102 @@
+namespace fl_mcp
+
+// Look at note onsets in the active Playlist, respecting the source window
+// of trimmed pattern clips as well as muted clips and tracks.
+priv fn triggers(b: [u8],p: Project,channel: u64,start: u64,length: u64) -> Vec<u64> fails { SongError } {
+    let patterns: Map<u64,Event> = Map.new()
+    let id: u64 = 0
+    let source = false
+    for i in 0..p.first_arr {
+        let e = p.events[i]
+        if e.code == 65 { id = word(b,e.data); source = false }
+        if e.code == 224 { patterns.insert(id,e) }
+        if e.code == 64 { source = word(b,e.data) == channel }
+        if source && e.code == 0 { require_song(b[e.data] != 0,"Trigger channel is muted")? }
+    }
+    let off: Set<u64> = Set.new()
+    for i in p.active_start..p.active_end {
+        let e = p.events[i]
+        if e.code == 238 && e.end-e.data >= 13 && b[e.data+12] == 0 { let _ = off.insert(dword(b,e.data)) }
+    }
+    let hits: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let clips = p.events[p.active_clips]
+    let visited: u64 = 0
+    for i in 0..(clips.end-clips.data)/88 {
+        let at = clips.data+i*88
+        let pos = dword(b,at)
+        let len = dword(b,at+8)
+        let key = word(b,at+6)
+        let base = word(b,at+4)
+        let lane = word(b,at+12)
+        if key <= base || lane >= 500 || off.contains(500-lane) || word(b,at+18)/8192%2 == 1 ||
+            pos+len <= start || pos >= start+length { continue }
+        let .Some(e) = patterns.lookup(key-base) else { continue }
+        let left = if dword(b,at+24) >= 2147483648 { 0 } else { dword(b,at+24) }
+        let count = (e.end-e.data)/24
+        visited += count
+        require_song(visited <= 4194304,"Too many trigger notes to process. Use a shorter selection")?
+        for j in 0..count {
+            let index = e.data+j*24
+            let note = dword(b,index)
+            if word(b,index+6) != channel || b[index+21] == 0 || word(b,index+4)/8%2 == 1 ||
+                note < left || note >= left+len { continue }
+            let absolute = pos+note-left
+            if absolute < start || absolute >= start+length || seen.contains(absolute) { continue }
+            hits.push(absolute-start)
+            let _ = seen.insert(absolute)
+            require_song(hits.len() <= 4096,"More than 4096 triggers. Shorten the range")?
+        }
+    }
+    require_song(!hits.is_empty(),"No unmuted trigger notes in that Playlist range")?
+    hits.sort()
+    hits
+}
+
+priv fn saved_level(b: [u8],p: Project,location: u64) -> f64 fails { SongError } {
+    for i in p.active_end..p.events.len() {
+        let e = p.events[i]
+        if e.code != 225 { continue }
+        for j in 0..(e.end-e.data)/12 {
+            let at = e.data+12*j
+            if dword(b,at+4) == location {
+                let value = dword(b,at+8)
+                require_song(value > 0 && value <= 16000,"The target fader is silent or outside the supported range")?
+                return value.to_f64()/16000.0
+            }
+        }
+    }
+    fail .Invalid("No saved mixer fader for this insert")
+}
+
+priv fn duck_points(b: [u8],p: Project,op: std.json.Value,mut log: str) -> Vec<Breakpoint> fails { SongError } {
+    shape(op,["op","channel","insert","bar","bars","track","name","depth","release_beats"])?
+    let channel = edit_int(op,"channel",4095)?
+    require_song(p.instruments.contains(channel),"Choose a playable trigger channel")?
+    let base = saved_level(b,p,automation_address(b,p,op)?)?
+    let depth = edit_real(op,"depth",0.001,1.0)?
+    let quiet = base*(1.0-depth)
+    let release = (edit_real(op,"release_beats",0.0,8.0)?*p.ppq.to_f64()).round().to_u64()
+    require_song(release > 0,"release_beats must be at least one tick")?
+    let length = bar_duration(op,p)?
+    let times = triggers(b,p,channel,bar_tick(op,p)?,length)?
+    let points: Vec<Breakpoint> = []
+    if times[0] > 0 {
+        points.push(Breakpoint { tick:0,level:base })
+        if times[0] > 1 { points.push(Breakpoint { tick:times[0]-1,level:base }) }
+    }
+    for i in 0..times.len() {
+        let t = times[i]
+        points.push(Breakpoint { tick:t,level:quiet })
+        let last = i+1 == times.len()
+        let next = if last { length } else { times[i+1]-1 }
+        if next <= t { continue }
+        let end = std.num.min(t+release,next)
+        let level = if last { base } else { quiet+(base-quiet)*(end-t).to_f64()/release.to_f64() }
+        points.push(Breakpoint { tick:end,level })
+        if next > end { points.push(Breakpoint { tick:next,level:base }) }
+    }
+    require_song(points.len() <= 4096,"More than 4096 automation points. Shorten the range")?
+    log.push(",\"triggers\":${times.len()},\"resting_level\":$base,\"ducked_level\":$quiet")
+    points
+}

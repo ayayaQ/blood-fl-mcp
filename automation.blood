@@ -1,0 +1,275 @@
+namespace fl_mcp
+
+@derive(Copy)
+priv struct Breakpoint {
+    tick: u64
+    level: f64
+}
+
+priv fn automation_address(b: [u8],p: Project,op: std.json.Value) -> u64 fails { SongError } {
+    let duck = as_text(op,"op") == "duck"
+    let kind = if duck { "mixer_volume" } else { as_text(op,"target") }
+    let param = kind == "instrument_parameter" || kind == "effect_parameter"
+    let fx = kind == "effect_parameter" || kind == "effect_mix"
+    require_song(has_arg(op,"parameter") == param && has_arg(op,"slot") == fx,
+        "Use parameter only for a plugin control and slot only for an effect")?
+    let index = if param { edit_int(op,"parameter",32767)? } else { 0 }
+    if fx || kind == "mixer_volume" || kind == "mixer_pan" || kind == "stereo_separation" {
+        require_song(duck || !has_arg(op,"channel"), "Omit channel for mixer automation")?
+        let insert = edit_int(op,"insert",127)?
+        check_insert(p,insert)?
+        let group = 0x7000 + insert*64
+        if fx {
+            let slot = edit_int(op,"slot",63)?
+            let _ = slot_location(b,p,insert,slot,false)?
+            return (group+slot)*65536 + (if param { 0x8000+index } else { 0x1f01 })
+        }
+        let control: u64 = if kind == "mixer_volume" { 0x1fc0 } else if kind == "mixer_pan" { 0x1fc1 } else { 0x1fc2 }
+        return group*65536+control
+    }
+    require_song(!has_arg(op,"insert"),"Choose channel for an instrument or insert for a mixer control")?
+    let channel = edit_int(op,"channel",4095)?
+    require_song(p.instruments.contains(channel),"Choose a playable file channel for instrument automation")?
+    let control: u64 = if kind == "instrument_parameter" { 0x8000+index }
+        else if kind == "channel_volume" { 0 }
+        else if kind == "channel_pan" { 1 }
+        else if kind == "cutoff" { 2 }
+        else if kind == "resonance" { 3 }
+        else if kind == "pitch" { 4 }
+        else { fail .Invalid("Unknown automation target. Read fl_edit_guide") }
+    channel*65536+control
+}
+
+priv fn read_points(p: Project,op: std.json.Value) -> Vec<Breakpoint> fails { SongError } {
+    if as_text(op,"op") == "curve" { shape(op,["op","channel","points"])? }
+    else { shape(op,["op","target","channel","insert","slot","parameter","bar","track","points","name"])? }
+    let rows = field(op,"points")
+    require_song(rows.is_array() && rows.len() >= 2 && rows.len() <= 4096,"Supply 2 to 4096 [beat, level] automation points")?
+    let points: Vec<Breakpoint> = []
+    let last: u64 = 0
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? .Null
+        require_song(row.is_array() && row.len() == 2,"Expected [beat, level]")?
+        let beat = (row.at(0) ?? .Null).as_f64() ?? -1.0
+        let level = (row.at(1) ?? .Null).as_f64() ?? -1.0
+        require_song(beat >= 0.0 && beat <= 16384.0 && level >= 0.0 && level <= 1.0,"Automation beat must be 0..16384 and level 0..1")?
+        let tick = (beat*p.ppq.to_f64()).round().to_u64()
+        require_song((i == 0 && beat == 0.0) || (i > 0 && tick > last),"Start at beat 0. Keep points in ascending order at least one tick apart")?
+        points.push(Breakpoint { tick, level })
+        last = tick
+    }
+    points
+}
+
+priv fn curve_data(points: Vec<Breakpoint>,ppq: u64) -> std.bytes.Bytes needs { ProjectIO } {
+    // Native FL 26 automation, point-list v3, linear segments. The auxiliary
+    // curve remains flat at full scale with no additional controller links.
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(1)
+    data.push_u32_le(64)
+    data.push_byte(0)
+    data.push_u32_le(4)
+    data.push_u32_le(3)
+    data.push_u32_le(points.len().to_u32())
+    let prev: u64 = 0
+    for pt in points {
+        data.push_u64_le(ProjectIO.bits((pt.tick-prev).to_f64()/ppq.to_f64()))
+        data.push_u64_le(ProjectIO.bits(pt.level))
+        data.push_u32_le(0)
+        data.push_u32_le(if pt.tick == 0 { 0 } else { 33554432 })
+        prev = pt.tick
+    }
+    data.push_u32_le(1)
+    for _ in 0..4u64 { data.push_u32_le(4294967295) }
+    for value in [128u32,128,0,128,5,3,1] { data.push_u32_le(value) }
+    data.push_u64_le(0)
+    data.push_u64_le(ProjectIO.bits(1.0))
+    data.push_u64_le(0)
+    data.push_u32_le(1)
+    data.push_u32_le(0)
+    for _ in 0..3u64 { data.push_u32_le(4294967295) }
+    data.push_u32_le(45819)
+    data.push_u64_le(0)
+    data.push_u64_le(0)
+    data
+}
+
+priv fn automation_channel(b: [u8],p: Project,id: u64,label: str,curve: [u8]) -> std.bytes.Bytes fails { SongError } {
+    let block = channel_block(b,p,65536,true)?
+    let buf = std.bytes.Bytes.new()
+    let linked = false
+    let ranged = false
+    let named = false
+    for i in block.start..block.end {
+        let e = p.events[i]
+        let code = e.code
+        if code == 64 { emit_number(mut buf,64,id) }
+        else if code == 21 { emit_number(mut buf,21,5) }
+        else if code == 201 { emit_text(mut buf,201,"") }
+        else if code == 212 {
+            let wrapper = std.bytes.Bytes.zeroed(52)
+            wrapper.put_u32_le(8,4294967295)
+            wrapper.put_u32_le(16,80)
+            emit_data(mut buf,212,wrapper)
+        }
+        else if code == 203 { emit_text(mut buf,203,label); named = true }
+        else if code == 155 || code == 132 || code == 144 || code == 32 || code == 20 {
+            emit_number(mut buf,code.to_u8(),0)
+        }
+        else if code == 128 { emit_number(mut buf,128,11381306) }
+        else if code == 41 || code == 0 { emit_number(mut buf,code.to_u8(),1) }
+        else if code == 104 || code == 22 { emit_number(mut buf,104,0) }
+        else if code == 219 {
+            let minmax = std.bytes.Bytes.zeroed(24)
+            minmax.put_u32_le(4,12800)
+            minmax.put_u32_le(12,256)
+            emit_data(mut buf,219,minmax)
+            ranged = true
+        }
+        else if code == 221 { emit_data(mut buf,221,b"\x01\x00\x00\x00\xf4\x01\x00\x00\x00") }
+        else if code == 215 {
+            require_song(e.end-e.data == 168,"Unsupported automation channel parameters")?
+            let params = std.bytes.Bytes.new()
+            params.push_bytes(b[e.data..e.end])
+            params.put_u32_le(8,1)
+            params.put_u16_le(156,257)
+            emit_data(mut buf,215,params)
+        }
+        else if code == 145 {
+            emit_number(mut buf,145,1)
+            emit_data(mut buf,234,curve)
+            linked = true
+        }
+        else if code == 143 { emit_number(mut buf,143,3) }
+        else if code == 196 || code == 213 || code == 234 { continue }
+        else { buf.push_bytes(b[e.start..e.end]) }
+    }
+    require_song(linked && ranged && named,"This channel layout cannot host an automation clip")?
+    buf
+}
+
+priv fn automate(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
+    let points = if as_text(op,"op") == "duck" { duck_points(b,p,op,mut log)? } else { read_points(p,op)? }
+    let location = automation_address(b,p,op)?
+    let id = new_channel(p)?
+    let label = display_name(op)?
+    let bar = bar_tick(op,p)?
+    let length = points[points.len()-1].tick
+    let track = bounded(op,"track",500)?
+    let e = p.events[p.active_clips]
+    let count = (e.end-e.data)/88
+    let row = basic_clip(id,track,bar,length,count+1)
+    let items = playlist_rows(b,p,count,row,true)?
+    let channel = automation_channel(b,p,id,label,curve_data(points,p.ppq))?
+    let link_at: u64 = 0
+    for i in 0..p.first_arr {
+        let k = p.events[i]
+        if k.code == 64 && link_at == 0 { link_at = k.start }
+        if k.code == 226 || k.code == 227 {
+            require_song(k.end >= k.data+12 && dword(b,k.data+8) != location,
+                "That control already has a link. Use a different target or project version")?
+        }
+    }
+    let channel_at = p.events[p.first_arr].start
+    require_song(link_at > 0 && link_at < channel_at && channel_at < e.start,"Missing controller insertion point")?
+    let link = std.bytes.Bytes.zeroed(20)
+    link.put_u16_le(2,id.to_u16())
+    link.put_u32_le(8,location.to_u32())
+    link.put_u32_le(12,8)
+    link.put_u32_le(16,469)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b[0..link_at])
+    emit_data(mut out,227,link)
+    out.push_bytes(b[link_at..channel_at])
+    out.push_bytes(channel)
+    out.push_bytes(b[channel_at..e.start])
+    out.push_bytes(items)
+    out.push_bytes(b[e.end..b.len()])
+    log.push(",\"channel\":$id,\"name\":${quote(label)},\"point_count\":${points.len()},\"control\":$location,\"clip\":${clip_summary(row,0,p.ppq*4)}")
+    edited_file(move out,p.channels.len()+1)?
+}
+
+priv fn control_summary(location: u64) -> str {
+    let group = location/65536
+    let control = location%65536
+    let address = if group >= 0x7000 && group < 0xb000 {
+        "\"insert\":${(group-0x7000)/64},\"slot\":${group%64}"
+    } else if group < 4096 { "\"channel\":$group" } else { "\"group\":$group" }
+    let target = if group < 4096 {
+        if control == 0 { "channel_volume" } else if control == 1 { "channel_pan" }
+        else if control == 2 { "cutoff" } else if control == 3 { "resonance" }
+        else if control == 4 { "pitch" } else if control >= 0x8000 { "instrument_parameter" }
+        else { "other" }
+    } else if group >= 0x7000 && group < 0xb000 {
+        if control == 0x1fc0 { "mixer_volume" } else if control == 0x1fc1 { "mixer_pan" }
+        else if control == 0x1fc2 { "stereo_separation" } else if control == 0x1f01 { "effect_mix" }
+        else if control >= 0x8000 { "effect_parameter" } else { "other" }
+    } else { "other" }
+    let param = if control >= 0x8000 { ",\"parameter\":${control-0x8000}" } else { "" }
+    "{\"target\":${quote(target)},$address,\"control\":$location$param}"
+}
+
+priv fn curve_view(b: [u8],p: Project,args: std.json.Value) -> str needs { ProjectIO } fails { SongError } {
+    let channel = unsigned(args,"channel")
+    let first = unsigned(args,"start")
+    let limit = field(args,"limit").as_u64() ?? 64
+    let active = false
+    let links: Vec<str> = []
+    let rows: Vec<str> = []
+    let name = ""
+    let position = 0.0
+    let n: u64 = 0
+    for i in 0..p.first_arr {
+        let e = p.events[i]
+        if e.code == 227 && e.end-e.data >= 12 && word(b,e.data+2) == channel {
+            require_song(links.len() < 512,"Too many controller links")?
+            links.push(control_summary(dword(b,e.data+8)))
+        }
+        if e.code == 64 { active = word(b,e.data) == channel }
+        if !active { continue }
+        if e.code == 203 { name = event_text(b,e) }
+        if e.code != 234 { continue }
+        require_song(e.end-e.data >= 21 && dword(b,e.data) == 1 && dword(b,e.data+9) == 4 &&
+            dword(b,e.data+13) == 3,"Only native FL 26 v3 automation point lists are readable")?
+        n = dword(b,e.data+17)
+        require_song(n > 0 && n <= 131072 && e.end-e.data >= 109+n*24,"Invalid point count")?
+        for j in 0..n {
+            let at = e.data+21+j*24
+            let delta = ProjectIO.real(std.bytes.load_u64_le(b,at))
+            let level = ProjectIO.real(std.bytes.load_u64_le(b,at+8))
+            require_song(delta >= 0.0 && delta < 10000000.0 && level >= -1.0 && level <= 2.0,"Invalid automation point")?
+            position += delta
+            if j >= first && j < first+limit { rows.push("[$position,$level]") }
+        }
+    }
+    require_song(n > 0,"No automation on this channel. Read fl_project and choose a type 5 channel")?
+    "{\"channel\":$channel,\"name\":${quote(name)},\"links\":${list_json(links)},\"point_count\":$n,\"length_beats\":$position,\"start\":$first,\"points\":${list_json(rows)}}"
+}
+
+// Replace the main curve only. FL can reuse an automation channel in several
+// arrangements, so require an unchanged time span and leave clip windows alone.
+priv fn replace_points(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
+    let id = edit_int(op,"channel",4095)?
+    let points = read_points(p,op)?
+    let old = std.json.Value.parse(curve_view(b,p,op)?) ?? .Null
+    let beats = field(old,"length_beats").as_f64() ?? -1.0
+    require_song(beats > 0.0 && beats <= 16384.0 && (beats*p.ppq.to_f64()).round().to_u64() == points[points.len()-1].tick,
+        "Keep the final point at $beats beats to preserve all existing clip placements")?
+    let active = false
+    for i in 0..p.first_arr {
+        let e = p.events[i]
+        if e.code == 64 { active = word(b,e.data) == id }
+        if !active || e.code != 234 { continue }
+        let count = dword(b,e.data+17)
+        let data = curve_data(points,p.ppq)
+        let replacement = std.bytes.Bytes.new()
+        replacement.push_bytes(b[e.data..e.data+17])
+        replacement.push_bytes(data.view_of()[17..21+points.len()*24])
+        replacement.push_bytes(b[e.data+21+count*24..e.end])
+        let record = std.bytes.Bytes.new()
+        emit_data(mut record,234,replacement)
+        log.push(",\"channel\":$id,\"previous_points\":$count,\"point_count\":${points.len()},\"length_beats\":$beats")
+        return splice(b,e.start,e.end,record,p.channels.len())?
+    }
+    fail .Invalid("No matching automation curve")
+}

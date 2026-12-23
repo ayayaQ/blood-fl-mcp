@@ -1,0 +1,61 @@
+namespace fl_mcp
+
+priv fn version_args(restore: bool) -> Vec<Arg> {
+    [
+        words("source","Absolute path of the saved FLP to copy. Unsaved changes and external assets are excluded.",true),
+        words("expected_sha256","source_sha256 from fl_project or fl_checkpoint.",restore),
+        words("destination","Unused absolute .flp path. Defaults to the next available numbered version next to source.",false),
+    ]
+}
+
+priv fn next_name(path: str, restore: bool, number: u64) -> str {
+    let bytes = std.bytes.of_str(path)
+    let stem = std.text.from_utf8_slice(bytes.view_of()[0..path.len()-4]) ?? ""
+    let kind = if restore { "restored" } else { "checkpoint" }
+    let pad = if number < 10 { "00" } else if number < 100 { "0" } else { "" }
+    "$stem $kind $pad$number.flp"
+}
+
+priv fn checkpoint(args: std.json.Value, restore: bool) -> str needs { ProjectIO } fails { SongError } {
+    let path = as_text(args,"source")
+    let b = load_project(path)?
+    let _ = parse_project(b)?
+    let digest = revision(b,b"")?
+    require_song(!has_arg(args,"expected_sha256") || as_text(args,"expected_sha256") == digest,
+        "The saved revision changed. Inspect it with fl_project before copying")?
+    let dst = as_text(args,"destination")
+    let auto = dst.is_empty()
+    let done = for i in 1..=999u64 {
+        if auto { dst = next_name(path,restore,i) }
+        let result = ProjectIO.publish(dst,b)
+        if result == -2 && auto { continue }
+        require_song(result != -2,"Destination already exists. Choose an unused FLP path")?
+        require_song(result == 0,"Could not publish a new FLP. Check directory, name length and free space")?
+        break true
+    } else { false }
+    require_song(done,"No free version number from 001 to 999. Supply a new destination")?
+    let verify = load_project(dst)?
+    require_song(revision(verify,b"")? == digest,"Copy changed after publication, inspect destination")?
+    "{\"source\":${quote(path)},\"destination\":${quote(dst)},\"source_sha256\":${quote(digest)},\"restored\":$restore,\"verified\":true,\"includes_external_assets\":false}"
+}
+
+priv fn open_in_studio(args: std.json.Value, offline: bool) -> str needs { ProjectIO, Mac, std.sys.Clock } fails { SongError } {
+    require_song(!offline,"Opening a project requires the live FL Studio bridge")?
+    let path = as_text(args,"source")
+    let b = load_project(path)?
+    let _ = parse_project(b)?
+    let digest = revision(b,b"")?
+    require_song(as_text(args,"expected_sha256") == digest,"File changed. Read fl_project and verify the saved revision")?
+    let raw = exchange("1","fl_status","{}",false)
+    let status = field(field(std.json.Value.parse(raw) ?? .Null,"result"),"structuredContent")
+    let session = as_text(status,"session_id")
+    require_song(!session.is_empty() && as_text(args,"expected_session") == session,
+        "Session unavailable or changed. Check fl_status")?
+    require_song(!(field(status,"playing").as_bool() ?? true) && !(field(status,"recording").as_bool() ?? true),
+        "Stop playback and disarm recording before switching projects")?
+    require_song((field(status,"changed").as_i64() ?? 1) == 0,"The open project has unsaved changes or unknown save state. Save it first")?
+    let rc = ProjectIO.launch(path,b)
+    require_song(rc != -1,"The saved file changed during the open request")?
+    require_song(rc == 0,"Launch Services could not open this file in FL Studio 2026")?
+    "{\"requested\":${quote(path)},\"source_sha256\":${quote(digest)},\"previous_session\":${quote(session)},\"verify\":\"Opening is asynchronous. Check fl_status for a new session, then inspect the channels and arrangement before editing.\"}"
+}

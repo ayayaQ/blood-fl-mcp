@@ -1,0 +1,161 @@
+namespace fl_mcp
+
+priv fn list_arg(key: str, low: i64, high: i64, required: bool, description: str) -> Arg {
+    Arg { key:key.clone(), kind:"ids",required, low,high,description:description.clone() }
+}
+
+priv fn stem_args() -> Vec<Arg> {
+    let a = audio_args(true,false)
+    a.push(words("scope","channel for file channel IDs, insert for direct rack assignments, bus to isolate sends to Master while retaining upstream routing and sidechains, playlist for Playlist track numbers",true))
+    a.push(list_arg("ids",0,65535,true,"One or more source IDs to keep together. Each call renders a single stem. Playlist IDs start at 1."))
+    a
+}
+
+priv fn stem_filter(mut b: std.bytes.Bytes, p: Project, args: std.json.Value) fails { SongError } {
+    let scope = as_text(args,"scope")
+    let ids = field(args,"ids")
+    let keep: Set<u64> = Set.new()
+    for i in 0..ids.len() {
+        let id = note_integer(ids,i,65535)?
+        require_song(!keep.contains(id), "Repeated stem ID")?
+        let _ = keep.insert(id)
+    }
+    let matched: Set<u64> = Set.new()
+    if scope == "playlist" {
+        require_song(!has_arg(args,"pattern"),"Choose Playlist tracks or a pattern, not both")?
+        let e = p.events[p.active_clips]
+        let automations: Set<u64> = Set.new()
+        let ch: u64 = 65536
+        for i in 0..p.first_arr {
+            let item = p.events[i]
+            if item.code == 64 { ch = word(b,item.data) }
+            if item.code == 21 && b.view_of()[item.data] == 5 { let _ = automations.insert(ch) }
+        }
+        for j in 0..(e.end-e.data)/88 {
+            let at = e.data+j*88
+            let row = word(b,at+12)
+            require_song(row < 500,"Invalid Playlist row")?
+            let track = 500-row
+            let clip = word(b,at+6)
+            if clip <= word(b,at+4) && automations.contains(clip) { continue }
+            let flags = word(b,at+18)
+            if keep.contains(track) {
+                if (flags/8192)%2 == 0 { let _ = matched.insert(track) }
+            } else if (flags/8192)%2 == 0 {
+                b.put_u16_le(at+18,(flags+8192).to_u16())
+            }
+        }
+    } else {
+        let bus = scope == "bus"
+        require_song(scope == "channel" || scope == "insert" || bus,"Expected channel, insert, bus or playlist scope")?
+        if bus {
+            let desk = mixer_data(b,p)?
+            for track in 1..desk.count {
+                if (desk.paths.lookup(track*256) ?? 0) == 0 { continue }
+                if keep.contains(track) { let _ = matched.insert(track); continue }
+                let route = p.events[desk.routing[track]]
+                // Clear only the first routing byte (the direct Master send).
+                // Keep the preceding variable-length size byte intact.
+                let size = b.view_of()[route.data-1]
+                b.put_u16_le(route.data-1,size.to_u16())
+            }
+            require_song(matched.len() == keep.len(),"Bus stems require non-Master inserts with an audible direct Master send. Check fl_saved_mixer")?
+        }
+        let ch: u64 = 65536
+        let enabled: u64 = 0
+        let insert: u64 = 0
+        let kind: u64 = 0
+        for i in 0..=p.first_arr {
+            let e = p.events[i]
+            if e.code == 64 || e.code == 65 || e.code == 99 {
+                if ch < 65536 && kind != 5 {
+                    require_song(enabled > 0, "Missing channel enable record")?
+                    let id = if scope == "channel" { ch } else { insert }
+                    if bus {
+                        if insert == 0 { b.put_u16_le(enabled,0) }
+                    } else if keep.contains(id) {
+                        if b.view_of()[enabled+1] != 0 { let _ = matched.insert(id) }
+                    } else {
+                        // Channel event 0 and its disabled byte.
+                        b.put_u16_le(enabled,0)
+                    }
+                }
+                ch = 65536
+                enabled = 0
+                insert = 0
+                kind = 0
+            }
+            if e.code == 64 { ch=word(b,e.data) }
+            else if e.code == 21 { kind=b.view_of()[e.data].to_u64() }
+            else if e.code == 0 { enabled=e.start }
+            else if e.code == 104 { insert=word(b,e.data) }
+            else if e.code == 22 { insert=b.view_of()[e.data].to_u64() }
+        }
+    }
+    require_song(!keep.is_empty() && matched.len() == keep.len(),
+        "A stem ID is missing, muted, or has no directly assigned source. Check fl_project")?
+}
+
+test "bus isolation retains keys, channel isolation retains automation" {
+    let b = std.bytes.Bytes.zeroed(22)
+    let channel_offsets: Vec<u64> = []
+    for i in 0..4u64 {
+        emit_number(mut b,64,i)
+        emit_number(mut b,21,if i == 3 { 5 } else { 0 })
+        channel_offsets.push(b.len()+1)
+        emit_number(mut b,0,1)
+        emit_number(mut b,104,if i == 3 { 0 } else { i })
+    }
+    emit_number(mut b,99,0)
+    let rows = std.bytes.Bytes.new()
+    rows.push_bytes(basic_clip(20481,1,0,384,1))
+    rows.push_bytes(basic_clip(20482,2,0,384,2))
+    rows.push_bytes(basic_clip(3,3,0,384,3))
+    emit_data(mut b,233,rows)
+    emit_number(mut b,100,0)
+    for i in 0..4u64 {
+        emit_data(mut b,236,b"\x00")
+        if i == 1 { emit_data(mut b,235,b"\x01\x00\x01") }
+        else { emit_data(mut b,235,b"\x01") }
+    }
+    let params = std.bytes.Bytes.zeroed(12)
+    params.put_u32_le(4,mixer_address(1,0,8194).to_u32())
+    emit_data(mut b,225,params)
+    let p = Project { ppq:96 }
+    let at: u64 = 22
+    while at < b.len() {
+        let e = event_at(b,at)?
+        if e.code == 99 { p.first_arr = p.events.len() }
+        if e.code == 233 { p.active_clips = p.events.len() }
+        if e.code == 100 { p.active_end = p.events.len() }
+        p.events.push(e)
+        at = e.end
+    }
+    let original = std.bytes.Bytes.new()
+    original.push_bytes(b)
+    let a = std.json.Value.parse(r#"{"scope":"bus","ids":[2]}"#)?
+    stem_filter(mut b,p,a)?
+    let desk = mixer_data(b,p)?
+    assert !desk.paths.contains(256)
+    assert (desk.paths.lookup(258) ?? 1) == 0
+    assert desk.paths.contains(512)
+    assert b.view_of()[channel_offsets[0]] == 0
+    assert b.view_of()[channel_offsets[1]] == 1
+    assert b.view_of()[channel_offsets[3]] == 1
+    for scope in ["channel","insert","playlist"] {
+        let clone = std.bytes.Bytes.new()
+        clone.push_bytes(original)
+        let arg = std.json.Value.parse("{\"scope\":${quote(scope)},\"ids\":[1]}")?
+        stem_filter(mut clone,p,arg)?
+        if scope == "playlist" {
+            let e = p.events[p.active_clips]
+            assert word(clone,e.data+18) == 64
+            assert word(clone,e.data+88+18) == 8256
+            assert word(clone,e.data+176+18) == 64
+        } else {
+            assert clone.view_of()[channel_offsets[1]] == 1
+            assert clone.view_of()[channel_offsets[2]] == 0
+            assert clone.view_of()[channel_offsets[3]] == 1
+        }
+    }
+}

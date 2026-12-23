@@ -1,0 +1,248 @@
+namespace fl_mcp
+
+priv struct Preset {
+    plugin: str = ""
+    state: std.bytes.Bytes = std.bytes.Bytes.new()
+    wrapper: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn load_preset(path: str,effect: bool) -> Preset needs { ProjectIO } fails { SongError } {
+    let kind = if effect { 2i32 } else { 1i32 }
+    require_song(ProjectIO.asset(path) == kind,"Expected a trusted FL plugin preset from the appropriate Generators or Effects directory. Read fl_library")?
+    let size = ProjectIO.size(path)
+    require_song(size >= 22 && size <= 16777216,"Expected a regular FL plugin .fst up to 16 MiB")?
+    let raw = std.bytes.Bytes.zeroed(size.to_u64())
+    require_song(ProjectIO.read(path,mut raw.slice_mut(0,size.to_u64())) == size,"Cannot read preset consistently")?
+    let b = raw.view_of()
+    require_song(dword(b,0) == 1684556870 && dword(b,4) == 6 && word(b,8) == 48 &&
+        dword(b,14) == 1952730182 && dword(b,18) == b.len()-22,"Expected an FL Studio single-plugin .fst file")?
+    let preset = Preset {}
+    let at: u64 = 22
+    let count: u64 = 0
+    while at < b.len() {
+        let e = event_at(b,at)?
+        count += 1
+        require_song(count <= 4096,"Unsupported preset layout")?
+        if e.code == 201 {
+            require_song(preset.plugin.is_empty() && e.end > e.data+1 && e.end-e.data <= 512 && b[e.end-1] == 0,"Bad preset plugin name")?
+            preset.plugin = if b[e.end-2] == 0 && (e.end-e.data)%2 == 0 {
+                event_text(b,e)
+            } else { std.text.from_utf8_slice(b[e.data..e.end-1]) ?? "" }
+        } else if e.code == 212 {
+            require_song(e.end-e.data == 52 && preset.wrapper.is_empty(),"Unsupported plugin wrapper")?
+            preset.wrapper.push_bytes(b[e.data..e.end])
+        } else if e.code == 213 {
+            require_song(preset.state.is_empty() && e.end > e.data,"Empty or multi-plugin preset")?
+            preset.state.push_bytes(b[e.data..e.end])
+        }
+        at = e.end
+    }
+    require_song(valid_string("name",preset.plugin) && !preset.state.is_empty() && preset.wrapper.len() == 52,
+        "Preset does not include a plugin, wrapper and saved state. Pick another preset")?
+    // Never transfer process-specific window handles or the old mixer address.
+    preset.wrapper.put_u32_le(0,0)
+    preset.wrapper.put_u32_le(4,0)
+    for i in 5..9u64 { preset.wrapper.put_u32_le(i*4,0) }
+    preset
+}
+
+priv fn check_insert(p: Project, insert: u64) fails { SongError } {
+    let mixers: u64 = 0
+    for i in p.active_end..p.events.len() { if p.events[i].code == 236 { mixers += 1 } }
+    // Master, inserts and FL's special Current track.
+    require_song(insert + 1 < mixers && insert <= 255,"Mixer insert missing in this saved project")?
+}
+
+priv fn slot_location(b: [u8], p: Project, insert: u64, slot: u64, need_empty: bool) -> u64 fails { SongError } {
+    check_insert(p,insert)?
+    let track: u64 = 0
+    let loaded = false
+    for i in p.active_end..p.events.len() {
+        let e = p.events[i]
+        if e.code == 236 { track += 1; loaded = false }
+        if track != insert+1 { continue }
+        if e.code == 201 || e.code == 212 || e.code == 213 { loaded = true }
+        if e.code == 98 {
+            if word(b,e.data) == slot {
+                require_song(!need_empty || !loaded,"Slot is occupied. Use an empty effect slot")?
+                require_song(need_empty || loaded,"Load a plugin in this effect slot first")?
+                return e.start
+            }
+            loaded = false
+        }
+    }
+    fail .Invalid("Effect slot missing in this saved project")
+}
+
+priv fn add_effect(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
+    let comp = as_text(op,"op") == "sidechain"
+    if comp { shape(op,["op","insert","slot","trigger","threshold","ratio","attack","release"])? }
+    else { shape(op,["op","path","insert","slot","wet_only"])? }
+    let insert = edit_int(op,"insert",255)?
+    let slot = edit_int(op,"slot",63)?
+    let offset = slot_location(b,p,insert,slot,true)?
+    let preset = load_preset(if comp { "/Applications/FL Studio 2026.app/Contents/Resources/FL/Data/Patches/Plugin database/Effects/Dynamics/Fruity Limiter.fst" } else { as_text(op,"path") },true)?
+    if comp {
+        require_song(preset.plugin == "Fruity Limiter" && ((preset.state.len() == 168 && dword(preset.state,0) == 6) ||
+            (preset.state.len() == 169 && dword(preset.state,0) == 7)),"Unsupported stock Fruity Limiter preset version")?
+        let threshold = if has_arg(op,"threshold") { edit_real(op,"threshold",0.001,1.0)? } else { 0.32 }
+        let ratio = if has_arg(op,"ratio") { edit_real(op,"ratio",0.501,1.0)? } else { 0.70 }
+        let attack = if has_arg(op,"attack") { edit_real(op,"attack",0.0,1.0)? } else { 0.0 }
+        let release = if has_arg(op,"release") { edit_real(op,"release",0.0,1.0)? } else { 0.55 }
+        preset.state.put_u32_le(36,(threshold*1000.0).round().to_u32())
+        preset.state.put_u32_le(40,((ratio-0.5)*2000.0).round().to_u32())
+        preset.state.put_u32_le(48,(attack*10000.0).round().to_u32())
+        preset.state.put_u32_le(52,(release*10000.0).round().to_u32())
+        // Open on COMP and select the sole incoming sidechain as detector.
+        preset.state.put_u32_le(152,1)
+        preset.state.put_u32_le(164,1)
+        log.push(",\"trigger\":${unsigned(op,"trigger")},\"detector_input\":1,\"threshold\":$threshold,\"ratio\":$ratio,\"attack\":$attack,\"release\":$release")
+    }
+    if edit_flag(op,"wet_only")? {
+        require_song(preset.plugin == "Fruity Reeverb 2","wet_only supports Fruity Reeverb 2 presets")?
+        let size = preset.state.len()
+        if size == 53 { preset.state.put_u32_le(40,0) }
+        else if (size == 58 && dword(preset.state,0) == 10000) || (size == 66 && dword(preset.state,0) == 10001) {
+            preset.state.put_u32_le(44,0)
+        } else { fail .Invalid("Unsupported Fruity Reeverb 2 state version for a wet-only return") }
+        log.push(",\"dry_level\":0")
+    }
+    preset.wrapper.put_u32_le(0,insert.to_u32())
+    preset.wrapper.put_u32_le(4,slot.to_u32())
+    preset.wrapper.put_u32_le(16,320)
+    let buf = std.bytes.Bytes.new()
+    emit_text(mut buf,201,preset.plugin)
+    emit_data(mut buf,212,preset.wrapper)
+    emit_number(mut buf,155,0)
+    emit_number(mut buf,128,5656904)
+    emit_number(mut buf,41,0)
+    emit_data(mut buf,213,preset.state)
+    if !comp { log.push(",\"insert\":$insert") }
+    log.push(",\"slot\":$slot,\"plugin\":${quote(preset.plugin)}")
+    splice(b,offset,offset,buf,p.channels.len())?
+}
+
+@derive(Copy)
+priv struct RackBlock {
+    start: u64
+    end: u64
+    kind: u64
+}
+
+priv fn channel_block(b: [u8],p: Project,wanted: u64,sampler: bool) -> RackBlock fails { SongError } {
+    let found: u64 = 0
+    let kind: u64 = 65536
+    let best = RackBlock { start:0, end:0, kind:0 }
+    for i in 0..p.first_arr {
+        let e = p.events[i]
+        if e.code == 64 {
+            found = if wanted == 65536 || word(b,e.data) == wanted { i } else { 0 }
+            kind = 65536
+        }
+        if found == 0 { continue }
+        if e.code == 65 { found = 0 }
+        if e.code == 21 { kind = b[e.data].to_u64() }
+        if e.code == 51 {
+            if kind == 0 || kind == 2 {
+                let block = RackBlock { start:found,end:i+1,kind }
+                if wanted != 65536 || (kind == 0) == sampler { return block }
+                best = block
+            }
+            found = 0
+        }
+    }
+    require_song(best.start > 0,"No supported Sampler or generator channel block for this operation")?
+    best
+}
+
+priv fn new_channel(p: Project) -> u64 fails { SongError } {
+    let id: u64 = 0
+    for ch in p.channels { id = std.num.max(id,ch+1) }
+    require_song(id < 4096,"No free channel ID in the supported range")?
+    id
+}
+
+priv fn cut_group(b: [u8],p: Project) -> u64 fails { SongError } {
+    let busy: Set<u64> = Set.new()
+    for i in 0..p.first_arr {
+        let e = p.events[i]
+        if e.code == 132 {
+            let _ = busy.insert(word(b,e.data))
+            let _ = busy.insert(word(b,e.data+2))
+        }
+    }
+    for id in 1..=999u64 { if !busy.contains(id) { return id*65537 } }
+    fail .Invalid("No free cut group")
+}
+
+priv fn sound_edit(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
+    let k = as_text(op,"op")
+    if k == "load_effect" { return add_effect(b,p,op,mut log)? }
+    let clone = k == "clone"
+    let sample = k == "load_sample"
+    if clone { shape(op,["op","channel","name","insert"])? }
+    else { shape(op,["op","path","name","insert"])? }
+    let label = display_name(op)?
+    let next = new_channel(p)?
+    let model = if clone { edit_int(op,"channel",65535)? } else { 65536 }
+    let block = channel_block(b,p,model,sample)?
+    let path = as_text(op,"path")
+    if sample { require_song(ProjectIO.asset(path) == 3,"Expected an existing regular WAV, AIFF or FLAC sample at an absolute path")? }
+    let preset = if sample || clone { Preset {} } else { load_preset(path,false)? }
+    let insert = if has_arg(op,"insert") { edit_int(op,"insert",255)? } else { 0 }
+    if !clone || has_arg(op,"insert") { check_insert(p,insert)? }
+    let out = std.bytes.Bytes.new()
+    let routing = false
+    let named = false
+    let sound = false
+    let active = false
+    for i in block.start..block.end {
+        let e = p.events[i]
+        let code = e.code
+        if code == 64 { emit_number(mut out,64,next) }
+        else if code == 203 { emit_text(mut out,203,label); named = true }
+        else if code == 104 || code == 22 {
+            if clone && !has_arg(op,"insert") { out.push_bytes(b[e.start..e.end]) }
+            else { emit_number(mut out,104,insert) }
+            routing = true
+        } else if code == 132 && (dword(b,e.data) != 0 || !clone) {
+            emit_number(mut out,132,if !clone && sample { 0 } else { cut_group(b,p)? })
+        } else if clone {
+            out.push_bytes(b[e.start..e.end])
+        } else if code == 21 { emit_number(mut out,21,if sample { 0 } else { 2 }) }
+        else if code == 201 { emit_text(mut out,201,preset.plugin) }
+        else if code == 212 {
+            if sample {
+                let wrapper = std.bytes.Bytes.zeroed(52)
+                wrapper.put_u32_le(8,4294967295)
+                wrapper.put_u32_le(16,80)
+                emit_data(mut out,212,wrapper)
+            } else {
+                preset.wrapper.put_u32_le(16,336)
+                emit_data(mut out,212,preset.wrapper)
+            }
+        } else if code == 41 { emit_number(mut out,41,1) }
+        else if code == 213 || code == 196 { continue }
+        else if code == 0 {
+            if !sample { emit_data(mut out,213,preset.state); sound = true }
+            emit_number(mut out,0,1)
+            active = true
+        } else if code == 219 {
+            let levels = std.bytes.Bytes.zeroed(24)
+            levels.put_u32_le(0,6400)
+            levels.put_u32_le(4,10000)
+            levels.put_u32_le(12,256)
+            emit_data(mut out,219,levels)
+        } else if code == 143 { emit_number(mut out,143,if sample { 11 } else { 10 }) }
+        else if code == 170 && sample {
+            emit_text(mut out,196,path)
+            out.push_bytes(b[e.start..e.end])
+            sound = true
+        } else { out.push_bytes(b[e.start..e.end]) }
+    }
+    require_song(routing && named && (clone || (sound && active)),"This channel block has an unsupported layout. Choose a different source project")?
+    let at = p.events[p.first_arr].start
+    log.push(",\"channel\":$next,\"name\":${quote(label)}")
+    if !preset.plugin.is_empty() { log.push(",\"plugin\":${quote(preset.plugin)}") }
+    splice(b,at,at,out,p.channels.len()+1)?
+}

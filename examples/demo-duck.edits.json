@@ -1,0 +1,13 @@
+[
+  {
+    "op": "duck",
+    "channel": 0,
+    "insert": 5,
+    "name": "Bass dip on kick",
+    "track": 7,
+    "bar": 1,
+    "bars": 64,
+    "depth": 0.2,
+    "release_beats": 0.5
+  }
+]

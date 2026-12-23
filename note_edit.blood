@@ -1,0 +1,198 @@
+namespace fl_mcp
+
+// Normalized operations touch only the requested fields of native 24-byte
+// records. All other per-note data (articulation, color, flags) travels with it.
+@derive(Copy)
+priv struct NoteIndex {
+    pos: u64
+    channel: u64
+    pitch: u64
+    offset: u64
+}
+
+priv fn sorted_notes(b: [u8]) -> std.bytes.Bytes fails { SongError } {
+    require_song(b.len() % 24 == 0 && b.len() <= 24*65536,"Limit of 65536 native notes per edited pattern")?
+    let index: Vec<NoteIndex> = []
+    for i in 0..b.len()/24 {
+        let at = i*24
+        index.push(NoteIndex { pos:dword(b,at),channel:word(b,at+6),pitch:word(b,at+12),offset:at })
+    }
+    index.sort_by { a,b =>
+        if a.pos != b.pos { a.pos.cmp(b.pos) }
+        else if a.channel != b.channel { b.channel.cmp(a.channel) }
+        else { a.pitch.cmp(b.pitch) }
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..index.len() {
+        let z = index[i]
+        if i > 0 {
+            let prev = index[i-1]
+            if prev.pos == z.pos && prev.channel == z.channel {
+                require_song((prev.pitch != z.pitch || word(b,z.offset+4)%16/8 != word(b,prev.offset+4)%16/8) &&
+                    dword(b,z.offset+8) > 0 && dword(b,prev.offset+8) > 0,
+                    "Notes collide. Check duplicate pitches, step rows or jitter. Use positive lengths for chords")?
+            }
+        }
+        out.push_bytes(b[z.offset..z.offset+24])
+    }
+    out
+}
+
+priv fn append_note(mut out: std.bytes.Bytes,p: Project,row: std.json.Value) fails { SongError } {
+    require_song(row.is_array() && row.len() >= 5 && row.len() <= 8,
+        "Expected [channel,step,pitch,velocity,length,slide?,fine_cents?,pan?]")?
+    let channel = note_integer(row,0,65535)?
+    require_song(p.instruments.contains(channel),"Note must use a playable file channel")?
+    let at = note_ticks(row,1,p.ppq)?
+    let pitch = note_integer(row,2,127)?
+    let velocity = note_integer(row,3,127)?
+    let length = note_ticks(row,4,p.ppq)?
+    let slide = if row.len() > 5 { note_integer(row,5,1)? } else { 0 }
+    let fine = if row.len() > 6 { (row.at(6) ?? .Null).as_i64() ?? 2000 } else { 0 }
+    let pan = if row.len() > 7 { note_integer(row,7,128)? } else { 64 }
+    require_song(fine >= -1200 && fine <= 1200 && fine % 10 == 0,"Fine pitch must use 10-cent increments within ±1200 cents")?
+    require_song(velocity > 0 && at + std.num.max(length,1) <= 4096*p.ppq,"Invalid velocity or note beyond 1024 bars")?
+    require_song(length > 0 || (slide == 0 && at % (p.ppq/4) == 0),"Off-grid notes and slides require positive lengths")?
+    out.push_u32_le(at.to_u32())
+    out.push_u16_le((16384+8*slide).to_u16())
+    out.push_u16_le(channel.to_u16())
+    out.push_u32_le(length.to_u32())
+    out.push_u16_le(pitch.to_u16())
+    out.push_u16_le(0)
+    out.push_byte((120+fine/10).to_u8())
+    out.push_byte(0)
+    out.push_byte(64)
+    out.push_byte(0)
+    out.push_byte(pan.to_u8())
+    out.push_byte(velocity.to_u8())
+    out.push_u16_le(32896)
+}
+
+priv fn single_pattern(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes fails { SongError } {
+    shape(op,["op","mode","pattern","notes","channel","pitch","start_step","end_step"])?
+    let id = bounded(op,"pattern",999)?
+    let mode = as_text(op,"mode")
+    require_song(mode == "replace" || mode == "append" || mode == "delete","Choose notes mode append, replace or delete")?
+    let rows = field(op,"notes")
+    let append = mode == "append"
+    if mode == "delete" {
+        require_song(!has_arg(op,"notes"),"Omit notes when deleting")?
+    } else {
+        require_song(rows.is_array() && rows.len() > 0 && rows.len() <= 4096,"Expected 1 to 4096 notes")?
+    }
+    let ch = if has_arg(op,"channel") { edit_int(op,"channel",65535)? } else { 65536 }
+    let pitch = if has_arg(op,"pitch") { edit_int(op,"pitch",127)? } else { 128 }
+    let start = if has_arg(op,"start_step") { (edit_real(op,"start_step",0.0,16384.0)?*p.ppq.to_f64()/4.0).round().to_u64() } else { 0 }
+    let end = if has_arg(op,"end_step") { (edit_real(op,"end_step",0.0,16384.0)?*p.ppq.to_f64()/4.0).round().to_u64() } else { std.u64.MAX }
+    require_song(start < end && (ch == 65536 || p.instruments.contains(ch)),"Invalid step selection or file channel")?
+    require_song(!append || (ch == 65536 && pitch == 128 && !has_arg(op,"start_step") && !has_arg(op,"end_step")),
+        "Append takes only the pattern and the new notes. Use mode replace for a selection")?
+    let active = false
+    let removed: u64 = 0
+    let data = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let to: u64 = 0
+    for i in 0..p.notes_end {
+        let e = p.events[i]
+        if e.code == 65 { active = word(b,e.data) == id }
+        if !active || e.code != 224 { continue }
+        require_song(from == 0,"Multiple note blocks in pattern $id")?
+        from = e.start
+        to = e.end
+        for j in 0..(e.end-e.data)/24 {
+            let at = e.data+24*j
+            let tick = dword(b,at)
+            if !append && (ch == 65536 || ch == word(b,at+6)) && (pitch == 128 || pitch == word(b,at+12)) && tick >= start && tick < end {
+                removed += 1
+            } else { data.push_bytes(b[at..at+24]) }
+        }
+    }
+    require_song(from != 0,"No note block for pattern $id. Create new patterns with fl_preview_arrangement")?
+    require_song(append || removed > 0 || (mode == "replace" && data.is_empty()),"The note selection matched nothing")?
+    for i in 0..rows.len() { append_note(mut data,p,rows.at(i) ?? .Null)? }
+    let new = std.bytes.Bytes.new()
+    emit_data(mut new,224,sorted_notes(data)?)
+    log.push(",\"pattern\":$id,\"removed\":$removed,\"added\":${rows.len()}")
+    splice(b,from,to,new,p.channels.len())?
+}
+
+// Park-Miller is used solely for repeatable musical variation across previews.
+priv fn jitter(state: u64,amount: u64) -> i64 {
+    (state % (amount*2+1)).to_i64() - amount.to_i64()
+}
+
+priv fn transform_notes(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes fails { SongError } {
+    let remap = as_text(op,"op") == "remap"
+    if remap { shape(op,["op","patterns","channel","to_channel","copy","transpose"])? }
+    else { shape(op,["op","patterns","channel","swing","timing_ticks","velocity","seed","transpose"])? }
+    let from = if has_arg(op,"channel") || remap { edit_int(op,"channel",65535)? } else { 65536 }
+    let dest = if remap { edit_int(op,"to_channel",65535)? } else { 65536 }
+    require_song(from == 65536 || p.instruments.contains(from),"Unknown source instrument")?
+    require_song(!remap || (from != dest && p.instruments.contains(dest)),"Expected a different playable destination channel")?
+    let copy = edit_flag(op,"copy")?
+    let transpose = if has_arg(op,"transpose") { field(op,"transpose").as_i64() ?? 99 } else { 0 }
+    require_song(transpose >= -48 && transpose <= 48,"transpose requires -48 to 48 semitones")?
+    let swing = if has_arg(op,"swing") { edit_real(op,"swing",0.0,1.0)? } else { 0.0 }
+    let timing = if has_arg(op,"timing_ticks") { edit_int(op,"timing_ticks",p.ppq/4)? } else { 0 }
+    let velocity = if has_arg(op,"velocity") { edit_int(op,"velocity",40)? } else { 0 }
+    require_song(remap || swing > 0.0 || timing > 0 || velocity > 0 || transpose != 0,"Specify swing, velocity, timing_ticks or transpose")?
+    let seed = if has_arg(op,"seed") { edit_int(op,"seed",2147483647)? } else { 17 }
+    let state = seed%2147483646+1
+    let ids = field(op,"patterns")
+    require_song(ids.is_array() && ids.len() > 0 && ids.len() <= 999,"Provide patterns to transform")?
+    let selected: Set<u64> = Set.new()
+    for i in 0..ids.len() {
+        let id = note_integer(ids,i,999)?
+        require_song(p.playable.contains(id) && !selected.contains(id),"Missing, empty or duplicate pattern $id")?
+        let _ = selected.insert(id)
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let current: u64 = 0
+    let cursor: u64 = 0
+    let changed: u64 = 0
+    let touched: Set<u64> = Set.new()
+    let unit = p.ppq/4
+    for i in 0..p.notes_end {
+        let e = p.events[i]
+        if e.code == 65 { current = word(b,e.data) }
+        if e.code != 224 || !selected.contains(current) { continue }
+        let rows = std.bytes.Bytes.new()
+        for j in 0..(e.end-e.data)/24 {
+            let at = e.data + j*24
+            let ch = word(b,at+6)
+            if from != 65536 && from != ch { rows.push_bytes(b[at..at+24]); continue }
+            if copy { rows.push_bytes(b[at..at+24]) }
+            let offset = rows.len()
+            rows.push_bytes(b[at..at+24])
+            let key = word(b,at+12).to_i64()+transpose
+            require_song(key >= 0 && key <= 127,"Transposition outside MIDI pitch range")?
+            rows.put_u16_le(offset+12,key.to_u16())
+            if remap {
+                rows.put_u16_le(offset+6,dest.to_u16())
+            } else {
+                let time = dword(b,at)
+                let swing_ticks = if time%unit == 0 && time/unit%2 == 1 { (swing*unit.to_f64()/2.0).round().to_i64() } else { 0 }
+                state = state*48271%2147483647
+                let tick = std.num.max(0i64,time.to_i64()+swing_ticks+jitter(state,timing)).to_u64()
+                require_song(tick < 4096*p.ppq,"Humanized note exceeds 1024 bars")?
+                rows.put_u32_le(offset,tick.to_u32())
+                if tick%unit != 0 && dword(b,at+8) == 0 { rows.put_u32_le(offset+8,unit.to_u32()) }
+                if velocity > 0 {
+                    state = state*48271%2147483647
+                    let v = std.num.clamp(b[at+21].to_i64()+jitter(state,velocity),1i64,127i64)
+                    rows.put_u16_le(offset+20,(b[at+20].to_u64()+v.to_u64()*256).to_u16())
+                }
+            }
+            changed += 1
+            let _ = touched.insert(current)
+        }
+        out.push_bytes(b[cursor..e.start])
+        emit_data(mut out,224,sorted_notes(rows)?)
+        cursor = e.end
+    }
+    require_song(touched.len() == selected.len(),"At least one requested pattern had no matching notes")?
+    out.push_bytes(b[cursor..b.len()])
+    log.push(",\"patterns\":${ids.encode()},\"notes_processed\":$changed")
+    if !remap { log.push(",\"seed\":$seed") }
+    edited_file(move out,p.channels.len())?
+}

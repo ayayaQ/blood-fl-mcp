@@ -1,0 +1,140 @@
+namespace fl_mcp
+
+priv struct Changes {
+    data: std.bytes.Bytes
+    preview: str
+    report: str
+}
+
+priv fn check_edit_args(a: std.json.Value) -> str {
+    if has_arg(a,"operations") == has_arg(a,"edits_file") { return "Supply exactly one of operations and edits_file" }
+    if has_arg(a,"scope") != has_arg(a,"ids") { return "Supply both scope and ids for an isolated audition" }
+    ""
+}
+
+priv fn operations(a: std.json.Value) -> std.json.Value needs { ProjectIO } fails { SongError } {
+    require_song(check_edit_args(a).is_empty(),check_edit_args(a))?
+    if !has_arg(a,"edits_file") { return field(a,"operations") }
+    let path = as_text(a,"edits_file")
+    let size = ProjectIO.size(path)
+    require_song(size >= 2 && size <= 1048576, "Expected an absolute .edits.json file up to 1 MiB, no symlink")?
+    let buf = std.bytes.Bytes.zeroed(size.to_u64())
+    require_song(ProjectIO.read(path,mut buf.slice_mut(0,size.to_u64())) == size,"Edits file changed while reading")?
+    std.json.Value.parse(buf.to_str() ?? "") ?? .Null
+}
+
+priv fn edit_int(a: std.json.Value, key: str, high: u64) -> u64 fails { SongError } {
+    let v = field(a,key).as_u64() ?? std.u64.MAX
+    require_song(v <= high,"Expected integer $key in 0..$high")?
+    v
+}
+
+priv fn edit_real(a: std.json.Value,key: str, lo: f64, hi: f64) -> f64 fails { SongError } {
+    let v = field(a,key).as_f64() ?? (lo-1.0)
+    require_song(v >= lo && v <= hi,"Expected $key between $lo and $hi")?
+    v
+}
+
+priv fn edit_flag(a: std.json.Value,key: str) -> bool fails { SongError } {
+    if !has_arg(a,key) { return false }
+    require_song(field(a,key).is_bool(),"Expected boolean $key")?
+    field(a,key).as_bool() ?? false
+}
+
+priv fn edited_file(move out: std.bytes.Bytes, count: u64) -> std.bytes.Bytes fails { SongError } {
+    require_song(out.len() >= 22 && out.len() <= 67108864 && count <= 4096,"Edited project exceeds size or channel limit")?
+    let length = out.len() - 22
+    out.put_u16_le(10,count.to_u16())
+    out.put_u32_le(18,length.to_u32())
+    out
+}
+
+priv fn splice(b: [u8], start: u64, end: u64, data: [u8], count: u64) -> std.bytes.Bytes fails { SongError } {
+    require_song(start >= 22 && start <= end && end <= b.len(),"Invalid replacement offsets")?
+    let out = std.bytes.Bytes.with_capacity(b.len() - (end-start) + data.len())
+    out.push_bytes(b[0..start])
+    out.push_bytes(data)
+    out.push_bytes(b[end..b.len()])
+    edited_file(move out,count)?
+}
+
+priv fn one_edit(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
+    let k = as_text(op,"op")
+    log.push("\"op\":${quote(k)}")
+    if k == "clone" || k == "load_instrument" || k == "load_sample" || k == "load_effect" {
+        return sound_edit(b,p,op,mut log)?
+    }
+    if k == "notes" { return single_pattern(b,p,op,mut log)? }
+    if k == "clip" || k == "add_clip" { return clip_edit(b,p,op,mut log)? }
+    if k == "automation" || k == "duck" { return automate(b,p,op,mut log)? }
+    if k == "curve" { return replace_points(b,p,op,mut log)? }
+    if k == "route" { return route_edit(b,p,op,mut log)? }
+    if k == "mix" { return mixer_edit(b,p,op,mut log)? }
+    if k == "sidechain" {
+        let step = route_edit(b,p,op,mut log)?
+        let parsed = parse_project(step)?
+        return add_effect(step,parsed,op,mut log)?
+    }
+    if k == "humanize" || k == "remap" { return transform_notes(b,p,op,mut log)? }
+    fail .Invalid("Unknown edit operation. Read fl_edit_guide")
+}
+
+priv fn edit_program(src: [u8],args: std.json.Value) -> Changes needs { ProjectIO } fails { SongError } {
+    let ops = operations(args)?
+    require_song(ops.is_array() && ops.len() > 0 && ops.len() <= 64,"Expected an array of 1 to 64 operations")?
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    let logs: Vec<str> = []
+    let samples = std.bytes.Bytes.new()
+    let p = parse_project(b)?
+    require_song(p.beats == 4 && p.unit == 4,"Edits require a saved 4/4 project")?
+    let work: u64 = 0
+    for i in 0..ops.len() {
+        work += b.len()
+        require_song(work <= 536870912,"Split large projects into smaller edit batches")?
+        let item = ops.at(i) ?? .Null
+        if as_text(item,"op") == "load_sample" {
+            let digest = std.bytes.Bytes.zeroed(32)
+            require_song(ProjectIO.sample_hash(as_text(item,"path"),mut digest.slice_mut(0,32)) == 0,
+                "Operation ${i+1} requires a stable regular WAV, AIFF or FLAC sample up to 1 GiB")?
+            samples.push_bytes(digest)
+        }
+        let info = "{"
+        let next = try { one_edit(b,p,item,mut info)? } catch {
+            SongError.Invalid { reason } => fail .Invalid("Operation ${i+1} failed. $reason"),
+        }
+        let after = parse_project(next)?
+        require_song(p.arrangements.len() == after.arrangements.len() && p.selected == after.selected &&
+            p.ppq == after.ppq && p.tempo == after.tempo,"Unexpected change to the project structure")?
+        info.push("}")
+        logs.push(move info)
+        b = move next
+        p = move after
+    }
+    let token = revision(src,b)?
+    if !samples.is_empty() { token = revision(token,samples)? }
+    Changes { data: move b, preview: move token, report:list_json(logs) }
+}
+
+priv fn edit_call(args: std.json.Value, write: bool) -> str needs { ProjectIO } fails { SongError } {
+    let path = as_text(args,"source")
+    let original = load_project(path)?
+    let changes = edit_program(original,args)?
+    let p = parse_project(changes.data)?
+    let report = summarize(changes.data,p,args,64)?
+    let info = "{\"source\":${quote(path)},\"preview_id\":${quote(changes.preview)},\"written\":$write,\"changes\":${changes.report},"
+    if write {
+        require_song(changes.preview == as_text(args,"preview_id"),"Stale edit preview. Run fl_preview_edit on the current source and assets")?
+        let dst = as_text(args,"destination")
+        let hash = revision(changes.data,b"")?
+        let rc = ProjectIO.publish(dst,changes.data)
+        require_song(rc != -2,"Destination already exists. Choose a new .flp path")?
+        require_song(rc == 0,"Could not publish the edited FLP. Check permissions and available space")?
+        let check = load_project(dst)?
+        require_song(revision(check,b"")? == hash,"Saved file changed. Inspect the destination")?
+        info.push("\"destination\":${quote(dst)},\"destination_sha256\":${quote(hash)},")
+    }
+    info.push(report)
+    info.push("}")
+    info
+}

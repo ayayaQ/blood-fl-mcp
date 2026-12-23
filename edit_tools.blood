@@ -1,0 +1,76 @@
+namespace fl_mcp
+
+// A shared operation format for validation, temporary listening and publication.
+// The same edit program is run against the same bytes in all three modes.
+priv fn edit_args(mode: str) -> Vec<Arg> {
+    let a = if mode == "listen" { audio_args(true,false) } else {
+        [words("source","Absolute path of a trusted saved 4/4 FL Studio 26 project",true)]
+    }
+    a.push(collection("operations",false,64,"Run in order. File channel IDs and clip indices come from fl_project. Use fl_edit_guide for exact fields, units and examples. Choose operations or edits_file."))
+    a.push(words("edits_file","Absolute .edits.json path with the same operations array, up to 1 MiB.",false))
+    if mode == "listen" {
+        a.push(words("scope","Optional stem filter after editing. channel, insert, bus, or playlist",false))
+        a.push(list_arg("ids",0,65535,false,"IDs to hear together when scope is supplied"))
+    } else {
+        a.push(int_arg("pattern",1,999,false))
+        a.push(int_arg("start",0,1000000,false))
+        a.push(int_arg("limit",1,256,false))
+        if mode == "write" {
+            a.push(words("preview_id","Exact token from fl_preview_edit or fl_audition_edit using the same source and changes",true))
+            a.push(words("destination","Unused absolute .flp path, preferably alongside the source",true))
+        }
+    }
+    a
+}
+
+priv fn edit_schema(a: Arg) -> str {
+    let s = "\"operations\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"description\":${quote(a.description)},"
+    s.push(r#""items":{"type":"object","additionalProperties":false,"required":["op"],"properties":{"#)
+    s.push(r#""op":{"type":"string","enum":["clone","load_sample","load_instrument","load_effect","remap","notes","humanize","clip","add_clip","automation","curve","duck","route","mix","sidechain"]},"#)
+    s.push(r#""mode":{"type":"string","enum":["replace","append","delete","move","copy","update","bus","send","sidechain","off"]},"#)
+    s.push(r#""sources":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":255}},"#)
+    s.push(r#""target":{"type":"string","enum":["mixer_volume","mixer_pan","stereo_separation","effect_mix","effect_parameter","channel_volume","channel_pan","pitch","cutoff","resonance","instrument_parameter"]},"#)
+    s.push(r#""path":{"type":"string","minLength":1,"maxLength":1023},"patterns":{"type":"array","minItems":1,"maxItems":999,"uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":999}},"#)
+    s.push(r#""notes":{"type":"array","minItems":1,"maxItems":4096,"items":{"type":"array","minItems":5,"maxItems":8,"items":{"type":"number"}},"description":"[channel,step,pitch,velocity,length,slide_0_or_1?,fine_cents?,pan?]"},"#)
+    s.push(r#""points":{"type":"array","minItems":2,"maxItems":4096,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"description":"[offset in quarter-note beats, normalized value] from beat zero to the end"},"#)
+    let fields = [
+        words("name","Channel or automation name",false),
+        int_arg("channel",0,65535,false),int_arg("to_channel",0,65535,false),
+        int_arg("pattern",1,999,false),int_arg("clip",0,65535,false),
+        int_arg("track",1,500,false),int_arg("insert",0,255,false),int_arg("slot",0,63,false),
+        int_arg("parameter",0,32767,false),int_arg("seed",0,2147483647,false),
+        int_arg("velocity",0,40,false),int_arg("timing_ticks",0,240,false),
+        int_arg("transpose",-48,48,false),int_arg("pitch",0,127,false),
+        real_arg("bar",1,4096,false),real_arg("bars",0,4096,false),real_arg("swing",0,1,false),
+        real_arg("start_step",0,16384,false),real_arg("end_step",0,16384,false),
+        real_arg("depth",0,1,false),real_arg("release_beats",0,8,false),
+        flag("muted"),flag("copy"),flag("enabled"),flag("wet_only"),
+        real_arg("volume",0,1,false),real_arg("pan",-1,1,false),real_arg("separation",-1,1,false),
+        real_arg("mix",0,1,false),real_arg("level",0,1,false),int_arg("trigger",1,255,false),
+        real_arg("threshold",0,1,false),real_arg("ratio",0,1,false),real_arg("attack",0,1,false),real_arg("release",0,1,false)
+    ]
+    let props = [property(v) for v in fields]
+    s.push(std.text.join(props,","))
+    s.push("}}}")
+    s
+}
+
+priv fn edit_guide() -> str {
+    let s = r#"{"workflow":"Read fl_project. Use operations in order, or put the array in edits_file. Preview, audition, then write using preview_id. The saved source stays intact. IDs in this editor refer to file IDs. A new channel gets the next ID above the current maximum.","operations":["#
+    s.push(r#"{"op":"route","use":"Group mixer sources at insert. Mode bus removes direct Master paths. send preserves dry paths. sidechain adds a silent key route. off removes a route. Optional send or bus level 0..1, unity 0.8.","example":{"op":"route","mode":"bus","sources":[1,2,3,4],"insert":7}},"#)
+    s.push(r#"{"op":"mix","use":"Set mixer insert name, volume (unity 0.8), pan, separation, or effect enabled and mix with a slot. Pan and separation use -1..1. Other values are normalized.","example":{"op":"mix","insert":7,"name":"Drums","volume":0.75}},"#)
+    s.push(r#"{"op":"curve","use":"Replace the primary points of an existing automation channel with linear segments. Preserve length, target links and secondary curve. This changes all placements of that channel. Read fl_automation first.","example":{"op":"curve","channel":7,"points":[[0,0.8],[8,0.5],[16,0]]}},"#)
+    s.push(r#"{"op":"sidechain","use":"Route a trigger mixer insert to a target insert with no other mixer inputs and load a new stock Fruity Limiter into an empty slot with compressor sidechain input 1 selected. Optional FL normalized threshold, ratio (>0.5), attack and release. Check fl_parameters after opening.","example":{"op":"sidechain","trigger":1,"insert":5,"slot":0,"threshold":0.32,"ratio":0.7,"attack":0,"release":0.55}},"#)
+    s.push(r#"{"op":"clone","use":"Duplicate a playable channel and its state. Optional insert overrides routing.","example":{"op":"clone","channel":5,"name":"Keys B","insert":7}},"#)
+    s.push(r#"{"op":"load_instrument","use":"New instrument from a trusted Generators .fst returned by fl_library. Optional insert, default Master.","example":{"op":"load_instrument","path":"/.../Generators/FL Keys/Dance Piano.fst","name":"Dance","insert":7}},"#)
+    s.push(r#"{"op":"load_sample","use":"New Sampler from a WAV, AIFF or FLAC, with optional insert. Keep source audio available.","example":{"op":"load_sample","path":"/.../808 Kick.wav","name":"Kick B","insert":8}},"#)
+    s.push(r#"{"op":"load_effect","use":"Load an Effects .fst into an empty slot. For a shared Fruity Reeverb 2 return, use wet_only, leave slot mix at 1 and route source inserts in send mode. Slot 0 is first.","example":{"op":"load_effect","insert":8,"slot":0,"path":"/.../Effects/Delay reverb/Fruity Reeverb 2.fst","wet_only":true}},"#)
+    s.push(r#"{"op":"remap","use":"Move matching notes across patterns. copy=true doubles them instead. Optional transpose in semitones.","example":{"op":"remap","patterns":[14,15,16],"channel":5,"to_channel":6}},"#)
+    s.push(r#"{"op":"notes","use":"mode append, replace or delete within an existing pattern. Optional channel, pitch, start_step inclusive and end_step exclusive restrict selection. Omission selects all. For append or replace supply notes [channel, zero-based step, pitch, velocity, length, slide?, cents?, pan?]. Steps and lengths are 16ths. Zero length for a grid hit. Slide 1 needs a simultaneous sounding note on a compatible instrument. Cents in 10-cent increments. Pan 0..128 with center 64.","example":{"op":"notes","pattern":1,"mode":"append","notes":[[4,0,41,96,4],[4,2,48,96,1,1]]}},"#)
+    s.push(r#"{"op":"humanize","use":"Supply patterns and at least one of swing (0..1 delays odd sixteenths up to half a step), timing_ticks (jitter), velocity (jitter), transpose (semitones). Optional channel and seed. Off-grid step hits become short Piano Roll notes.","example":{"op":"humanize","patterns":[1],"channel":2,"swing":0.23,"velocity":8,"timing_ticks":1,"seed":42}},"#)
+    s.push(r#"{"op":"clip","use":"Index is start plus row index in the current fl_project clips page, recalculated after each operation. Move, copy, update or delete. Optional bar, bars, track, pattern, muted. Only pattern clips can change duration or pattern.","example":{"op":"clip","mode":"copy","clip":0,"bar":65,"track":1}},"#)
+    s.push(r#"{"op":"add_clip","use":"Add a single pattern clip to the selected Playlist. Bar and track start at 1. Bar positions and lengths may be fractional.","example":{"op":"add_clip","pattern":1,"bar":65,"track":3,"bars":2}},"#)
+    s.push(r#"{"op":"automation","use":"New editable Playlist automation. Supply name, track, bar and ascending points [beat,value] beginning at beat 0, values 0..1. For mixer_volume, mixer_pan or stereo_separation set insert. effect_mix adds slot. effect_parameter adds slot and parameter. For channel_volume, channel_pan, pitch, cutoff, resonance set channel. instrument_parameter adds parameter. Pitch center is 0.5, range follows the channel. Use the parameter ID from fl_parameters.","example":{"op":"automation","name":"Fade","track":10,"bar":61,"target":"mixer_volume","insert":6,"points":[[0,0.8],[16,0]]}},"#)
+    s.push(r#"{"op":"duck","use":"Generate a volume envelope on insert from trigger notes on channel across the chosen bars. depth is the fraction to reduce the normalized fader, release_beats controls recovery. Start and finish at the saved fader, except when a note hits on the first tick.","example":{"op":"duck","channel":0,"insert":5,"name":"Bass duck","track":11,"bar":1,"bars":64,"depth":0.26,"release_beats":0.48}}]}"#)
+    s
+}

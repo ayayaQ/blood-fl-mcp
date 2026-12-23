@@ -1,0 +1,12 @@
+Package {
+    name: "fl_mcp"
+    version: "0.4.0"
+    entry: "fl_mcp.main"
+    ffi: Ffi {
+        symbols: ["fl_midi_ensure", "fl_midi_exchange", "fl_project_size", "fl_project_read", "fl_project_digest", "fl_project_publish", "fl_project_open", "fl_audio_process", "fl_catalog", "fl_asset_kind", "fl_curve_bits", "fl_curve_value", "fl_meter", "fl_sample_hash"]
+        macos: Link {
+            c_sources: ["native/port.c", "native/project.c", "native/audio.c", "native/renderer.c", "native/wave.c", "native/library.c", "native/metering.c"]
+            frameworks: ["CoreMIDI", "CoreFoundation", "AudioToolbox", "Accelerate"]
+        }
+    }
+}

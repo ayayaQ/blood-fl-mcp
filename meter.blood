@@ -1,0 +1,60 @@
+namespace fl_mcp
+
+priv fn meter_tool(name: str) -> bool {
+    name == "fl_meter_audio" || name == "fl_compare_audio" || name == "fl_check_masking"
+}
+
+priv fn meter_args(kind: str) -> Vec<Arg> {
+    let a = [
+        words("wav","Absolute path to a finalized mono or stereo WAV",true),
+        int_arg("start_bar",1,4096,false),int_arg("bars",1,4096,false),
+        real_arg("tempo_bpm",20,300,false),real_arg("start_seconds",0,86400,false),
+        real_arg("seconds",0,3600,false)
+    ]
+    if kind != "meter" {
+        a.push(words("reference","Absolute WAV path of the reference or second stem. Defaults to the same time selection as wav.",true))
+        a.push(real_arg("reference_start_seconds",0,86400,false))
+    }
+    if kind == "compare" {
+        a.push(flag("include_audio"))
+        a.push(real_arg("listen_seconds",0,4,false))
+    } else if kind == "mask" {
+        a.push(int_arg("min_hz",10,390,false))
+        a.push(int_arg("max_hz",20,400,false))
+    }
+    a
+}
+
+priv fn meter_audio(name: str,a: std.json.Value) -> AudioReply needs { AudioIO } fails { SongError } {
+    let compare = name == "fl_compare_audio"
+    let mask = name == "fl_check_masking"
+    let rate = field(a,"tempo_bpm").as_f64() ?? 120.0
+    let bar = 240.0/rate
+    let first = if has_arg(a,"start_bar") { (unsigned(a,"start_bar")-1).to_f64()*bar }
+        else { field(a,"start_seconds").as_f64() ?? 0.0 }
+    let duration = if has_arg(a,"bars") { unsigned(a,"bars").to_f64()*bar }
+        else { field(a,"seconds").as_f64() ?? 0.0 }
+    let ref_start = field(a,"reference_start_seconds").as_f64() ?? first
+    let attach = compare && (field(a,"include_audio").as_bool() ?? true)
+    let listen = if attach { field(a,"listen_seconds").as_f64() ?? 4.0 } else { 0.0 }
+    require_song(!attach || listen >= 0.01,"listen_seconds must be at least 0.01")?
+    let bottom = field(a,"min_hz").as_f64() ?? 25.0
+    let top = field(a,"max_hz").as_f64() ?? 160.0
+    require_song(top-bottom >= 10.0,"Frequency range must be at least 10 Hz wide")?
+    let settings: Vec<f64> = [if compare { 1.0 } else if mask { 2.0 } else { 0.0 },first,ref_start,duration,listen,bottom,top]
+    let report = std.bytes.Bytes.zeroed(32768)
+    let cap: u64 = if attach { 768044 } else { 0 }
+    let wav = std.bytes.Bytes.zeroed(cap)
+    let rc = AudioIO.meter(as_text(a,"wav"),as_text(a,"reference"),settings,mut report.slice_mut(0,32768),mut wav.slice_mut(0,cap))
+    require_song(rc > 0 && rc <= 32768,audio_problem(rc))?
+    report.resize(rc.to_u64(),0)
+    let content = report.to_str() ?? ""
+    let data = std.json.Value.parse(content) ?? .Null
+    require_song(data.is_object(),"Invalid meter report")?
+    let audio = if attach && has_arg(data,"preview_seconds") {
+        let n = dword(wav,4)+8
+        require_song(n >= 44 && n <= cap,"Invalid comparison preview length")?
+        audio_base64(wav.view_of()[0..n])
+    } else { "" }
+    AudioReply { report: move content,audio:move audio }
+}

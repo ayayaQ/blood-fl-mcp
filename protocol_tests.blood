@@ -1,0 +1,99 @@
+namespace fl_mcp
+
+priv fn fixture(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":${quote(method)},\"params\":$params}"
+}
+
+priv fn parsed_reply(line: str) -> std.json.Value {
+    let .Reply(text) = handle(line, inventory()) else { return .Null }
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn error_code(line: str) -> i64 {
+    field(field(parsed_reply(line), "error"), "code").as_i64() ?? 0
+}
+
+priv fn bad_args(name: str, args: str) -> bool {
+    let line = fixture("tools/call", "{\"name\":${quote(name)},\"arguments\":$args}")
+    let response_obj = parsed_reply(line)
+    field(field(response_obj, "result"), "isError").as_bool() ?? false
+}
+
+test "notifications have no replies and cannot cause edits" {
+    let tools = inventory()
+    assert handle(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, tools) is .Silent
+    assert handle(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"fl_transport","arguments":{"action":"play"}}}"#, tools) is .Silent
+}
+
+test "RPC errors are distinct from tool errors" {
+    assert error_code("{") == -32700
+    assert error_code("[]") == -32600
+    assert error_code(fixture("unknown", "{}")) == -32601
+    assert error_code(fixture("tools/call", r#"{"name":"fl_exec"}"#)) == -32602
+    assert error_code(fixture("ping", "null")) == -32602
+    assert bad_args("fl_set_channel", r#"{"channel":0,"volume":1.01}"#)
+}
+
+test "modern and legacy discovery are valid JSON" {
+    let d = field(parsed_reply(fixture("server/discover", "{}")), "result")
+    assert as_text(d, "resultType") == "complete"
+    assert (field(d, "supportedVersions").at(0)?.as_str() ?? "") == "2026-07-28"
+    let legacy = parsed_reply(fixture("initialize", r#"{"protocolVersion":"2025-06-18"}"#))
+    assert as_text(legacy, "id") == "a\"b"
+    assert as_text(field(legacy, "result"), "protocolVersion") == "2025-06-18"
+    let unsupported = fixture("tools/list", r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01"}}"#)
+    assert error_code(unsupported) == -32022
+}
+
+test "reject stale-shaped, invalid, and oversized step arguments" {
+    assert bad_args("fl_set_steps", r#"{"pattern":1,"channel":0,"steps":"x"}"#)
+    assert bad_args("fl_set_steps", r#"{"pattern":1,"channel":0,"steps":"x","expected":".."}"#)
+    assert bad_args("fl_set_steps", r#"{"pattern":1,"channel":0,"steps":"xx","expected":"..","offset":255}"#)
+    assert bad_args("fl_set_steps", r#"{"pattern":1,"channel":0,"steps":"!","expected":"."}"#)
+    assert bad_args("fl_steps", r#"{"pattern":1,"channel":0,"offset":250}"#)
+}
+
+test "valid step request preserves context and optional arguments" {
+    let p = fixture("tools/call", r#"{"name":"fl_set_steps","arguments":{"pattern":1,"channel":0,"expected":"..x.","steps":"x.-."}}"#)
+    let .Call { name, args, modern, .. } = handle(p, inventory()) else { assert false; return }
+    assert name == "fl_set_steps"
+    assert !modern
+    assert as_text(std.json.Value.parse(args)?, "steps") == "x.-."
+}
+
+test "out of range, empty edits, duplicates and unknown arguments fail closed" {
+    assert bad_args("fl_set_tempo", r#"{"bpm":1e400}"#)
+    assert bad_args("fl_set_tempo", r#"{"bpm":140,"bpm":125}"#)
+    assert bad_args("fl_set_tempo", r#"{"bpm":true}"#)
+    assert bad_args("fl_set_mixer", r#"{"track":0}"#)
+    assert bad_args("fl_set_mixer", r#"{"track":-1,"pan":0.0}"#)
+    assert bad_args("fl_set_mixer", r#"{"track":2,"muted":1}"#)
+    assert bad_args("fl_transport", r#"{"action":"record"}"#)
+    assert bad_args("fl_status", r#"{"run":"anything"}"#)
+    assert bad_args("fl_set_parameter", r#"{"index":0,"slot":0,"plugin":"EQ","parameter_id":2,"value":-0.1}"#)
+}
+
+test "response text cannot inject extra JSON-RPC messages" {
+    let input = r#"{"ok":true,"data":{"name":"sample\n\"quoted\" 🎹"}}"#
+    let result = decode_reply("42", input, false)
+    assert !result.contains("\n")
+    let obj = std.json.Value.parse(result)?
+    assert unsigned(obj, "id") == 42
+    assert as_text(field(field(obj, "result"), "structuredContent"), "name") == "sample\n\"quoted\" 🎹"
+    let bad = std.json.Value.parse(decode_reply("0", "broken", false))?
+    assert field(field(bad, "result"), "isError").as_bool() ?? false
+}
+
+test "all supported rhythm lengths conserve the number of hits" {
+    for n in 1..=64u64 {
+        for hits in 0..=n {
+            let row = rhythm(n, hits, 63)
+            assert row.len() == n
+            let count: u64 = 0
+            for i in 0..n {
+                if row.byte(i) == 'x' { count += 1 }
+            }
+            assert count == hits
+        }
+    }
+}

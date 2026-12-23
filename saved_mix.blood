@@ -1,0 +1,242 @@
+namespace fl_mcp
+
+// FL 26 saves route enables in per-insert event 235 and send amounts in
+// the project-wide mixer parameter block. An enabled zero amount is a key.
+priv struct Desk {
+    headers: Vec<u64> = []
+    routing: Vec<u64> = []
+    params: u64 = 0
+    values: Map<u64,u64> = Map.new()
+    paths: Map<u64,u64> = Map.new()
+    count: u64 = 0
+}
+
+priv fn mixer_address(track: u64,slot: u64,control: u64) -> u64 {
+    (0x7000+track*64+slot)*65536+control
+}
+
+priv fn mixer_data(b: [u8],p: Project) -> Desk fails { SongError } {
+    let desk = Desk {}
+    for i in p.active_end..p.events.len() {
+        let e = p.events[i]
+        if e.code == 236 { desk.headers.push(i) }
+        if e.code == 235 {
+            require_song(desk.headers.len() == desk.routing.len()+1 && e.end-e.data <= 256,"Unsupported mixer routing layout")?
+            desk.routing.push(i)
+        }
+        if e.code == 225 {
+            require_song((e.end-e.data)%12 == 0 && e.end-e.data <= 12*131072 && desk.params == 0,"Unsupported mixer values layout")?
+            desk.params = i
+            for j in 0..(e.end-e.data)/12 {
+                let at = e.data+12*j
+                desk.values.insert(dword(b,at+4),dword(b,at+8))
+            }
+        }
+    }
+    let n = desk.headers.len()
+    require_song(n >= 2 && n <= 257 && n == desk.routing.len() && desk.params > desk.routing[n-1],"Expected FL Studio 26 mixer tracks and levels")?
+    desk.count = n-1
+    for i in 1..desk.count {
+        let e = p.events[desk.routing[i]]
+        for dst in 0..e.end-e.data {
+            if b[e.data+dst] == 0 { continue }
+            require_song(dst < desk.count && dst != i,"Unrecognized mixer destination")?
+            let level = desk.values.lookup(mixer_address(i,0,8192+dst)) ?? 12800
+            desk.paths.insert(i*256+dst,level)
+        }
+    }
+    desk
+}
+
+priv fn mix_signed(value: u64) -> f64 {
+    if value >= 2147483648 { value.to_f64()-4294967296.0 } else { value.to_f64() }
+}
+
+priv fn saved_mixer(b: [u8],p: Project,args: std.json.Value) -> str fails { SongError } {
+    let desk = mixer_data(b,p)?
+    let start = unsigned(args,"start")
+    let limit = field(args,"limit").as_u64() ?? 16
+    require_song(start < desk.count,"Insert outside saved mixer")?
+    let tracks: Vec<str> = []
+    for i in start..std.num.min(start+limit,desk.count) {
+        let first = desk.headers[i]
+        let before = p.events[first-1]
+        let name = if before.code == 204 { event_text(b,before) } else if i == 0 { "Master" } else { "Insert $i" }
+        let volume = desk.values.lookup(mixer_address(i,0,0x1fc0)) ?? 12800
+        let pan = mix_signed(desk.values.lookup(mixer_address(i,0,0x1fc1)) ?? 0)/6400.0
+        let sep = mix_signed(desk.values.lookup(mixer_address(i,0,0x1fc2)) ?? 0)/64.0
+        let outs: Vec<str> = []
+        for dst in 0..desk.count {
+            let .Some(level) = desk.paths.lookup(i*256+dst) else { continue }
+            outs.push("{\"track\":$dst,\"level\":${level.to_f64()/16000.0},\"sidechain\":${level == 0}}")
+        }
+        let effects: Vec<str> = []
+        let plugin = ""
+        let key_input: u64 = 0
+        for j in first+1..desk.routing[i] {
+            let e = p.events[j]
+            if e.code == 201 { plugin = event_text(b,e) }
+            if e.code == 213 && plugin == "Fruity Limiter" && e.end-e.data >= 168 {
+                key_input = dword(b,e.data+164)
+            }
+            if e.code != 98 || plugin.is_empty() { continue }
+            let slot = word(b,e.data)
+            let enabled = desk.values.lookup(mixer_address(i,slot,0x1f00)) ?? 1
+            let wet = desk.values.lookup(mixer_address(i,slot,0x1f01)) ?? 12800
+            let extra = if key_input == 0 { "" } else { ",\"sidechain_input\":$key_input" }
+            effects.push("{\"slot\":$slot,\"plugin\":${quote(plugin)},\"enabled\":${enabled == 1},\"mix\":${wet.to_f64()/12800.0}$extra}")
+            plugin = ""
+            key_input = 0
+        }
+        tracks.push("{\"track\":$i,\"name\":${quote(name)},\"volume\":${volume.to_f64()/16000.0},\"pan\":$pan,\"separation\":$sep,\"outputs\":${list_json(outs)},\"effects\":${list_json(effects)}}")
+    }
+    "{\"total\":${desk.count},\"start\":$start,\"tracks\":${list_json(tracks)}}"
+}
+
+priv fn reachable(desk: Desk,src: u64,dst: u64,audible: bool) -> bool {
+    let stack: Vec<u64> = [src]
+    let seen: Set<u64> = Set.new()
+    let at: u64 = 0
+    while at < stack.len() {
+        let i = stack[at]
+        if i == dst { return true }
+        at += 1
+        if i == 0 || seen.contains(i) { continue }
+        let _ = seen.insert(i)
+        for j in 0..desk.count {
+            let .Some(level) = desk.paths.lookup(i*256+j) else { continue }
+            if level != 0 || !audible { stack.push(j) }
+        }
+    }
+    false
+}
+
+// Update only the selected controls. Preserve unknown parameter flags and
+// extra records verbatim. Missing send amounts use the natural unity default.
+priv fn mix_parameters(b: [u8],e: Event,changes: Map<u64,u64>) -> std.bytes.Bytes fails { SongError } {
+    let pending: Set<u64> = Set.new()
+    for key in changes.keys_view() { let _ = pending.insert(key) }
+    let payload = std.bytes.Bytes.new()
+    for i in 0..(e.end-e.data)/12 {
+        let at = e.data+12*i
+        let key = dword(b,at+4)
+        let .Some(value) = changes.lookup(key) else { payload.push_bytes(b[at..at+12]); continue }
+        require_song(pending.contains(key),"Ambiguous duplicate mixer setting")?
+        let _ = pending.remove(key)
+        payload.push_bytes(b[at..at+8])
+        payload.push_u32_le(value.to_u32())
+    }
+    for key in pending.items_view() {
+        payload.push_u32_le(0)
+        payload.push_u32_le(key.to_u32())
+        payload.push_u32_le((changes.lookup(key) ?? 12800).to_u32())
+    }
+    let result = std.bytes.Bytes.new()
+    emit_data(mut result,225,payload)
+    result
+}
+
+priv fn route_edit(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes fails { SongError } {
+    let compressor = as_text(op,"op") == "sidechain"
+    if !compressor { shape(op,["op","mode","sources","insert","level"])? }
+    let desk = mixer_data(b,p)?
+    let mode = if compressor { "sidechain" } else { as_text(op,"mode") }
+    require_song(mode == "bus" || mode == "send" || mode == "sidechain" || mode == "off","Choose bus, send, sidechain or off")?
+    let dst = edit_int(op,"insert",desk.count-1)?
+    require_song(dst != 0 || mode == "send" || mode == "off","Use send or off for a Master route")?
+    let sources: Set<u64> = Set.new()
+    if compressor {
+        let src = bounded(op,"trigger",desk.count-1)?
+        let _ = sources.insert(src)
+        for j in 1..desk.count {
+            require_song(src == j || !desk.paths.contains(j*256+dst),"Sidechain compressor requires a single unambiguous incoming mixer source")?
+        }
+        require_song((desk.paths.lookup(src*256+dst) ?? 0) == 0,"Trigger already has an audible send to this insert")?
+    } else {
+        let ids = field(op,"sources")
+        require_song(ids.is_array() && ids.len() >= 1 && ids.len() <= 64,"List 1 to 64 distinct source inserts")?
+        for j in 0..ids.len() {
+            let src = note_integer(ids,j,desk.count-1)?
+            require_song(src > 0 && !sources.contains(src),"Choose distinct non-Master mixer sources")?
+            let _ = sources.insert(src)
+        }
+    }
+    require_song(!sources.contains(dst),"Cannot route a mixer track to itself")?
+    require_song(!has_arg(op,"level") || mode == "send" || mode == "bus","Omit level for off or sidechain")?
+    let amount = if has_arg(op,"level") { edit_real(op,"level",0.0001,1.0)? } else { 0.8 }
+    let raw = if mode == "sidechain" { 0 } else { (amount*16000.0).round().to_u64() }
+    let updates: Map<u64,u64> = Map.new()
+    for src in sources.items_view() {
+        if mode == "off" { let _ = desk.paths.remove(src*256+dst) }
+        else {
+            if mode == "bus" { let _ = desk.paths.remove(src*256) }
+            desk.paths.insert(src*256+dst,raw)
+            updates.insert(mixer_address(src,0,8192+dst),raw)
+        }
+    }
+    for src in sources.items_view() {
+        require_song(mode == "off" || !reachable(desk,dst,src,false),"This route would create feedback")?
+        require_song(reachable(desk,src,0,true),"Source $src would lose its last audible path to Master")?
+    }
+    let out = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    for src in 1..desk.count {
+        if !sources.contains(src) { continue }
+        let e = p.events[desk.routing[src]]
+        out.push_bytes(b[cursor..e.start])
+        let last: u64 = 0
+        for j in 0..desk.count { if desk.paths.contains(src*256+j) { last = j } }
+        let flags = std.bytes.Bytes.new()
+        for j in 0..=last { flags.push_byte(if desk.paths.contains(src*256+j) { 1 } else { 0 }) }
+        emit_data(mut out,235,flags)
+        cursor = e.end
+    }
+    let e = p.events[desk.params]
+    out.push_bytes(b[cursor..e.start])
+    out.push_bytes(mix_parameters(b,e,updates)?)
+    out.push_bytes(b[e.end..b.len()])
+    log.push(",\"mode\":${quote(mode)},\"insert\":$dst,\"source_count\":${sources.len()}")
+    if mode != "off" { log.push(",\"level\":${raw.to_f64()/16000.0}") }
+    edited_file(move out,p.channels.len())?
+}
+
+priv fn mixer_edit(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes fails { SongError } {
+    shape(op,["op","insert","volume","pan","separation","name","slot","mix","enabled"])?
+    let desk = mixer_data(b,p)?
+    let i = edit_int(op,"insert",desk.count-1)?
+    let changes: Map<u64,u64> = Map.new()
+    if has_arg(op,"volume") {
+        changes.insert(mixer_address(i,0,0x1fc0),(edit_real(op,"volume",0.0,1.0)?*16000.0).round().to_u64())
+    }
+    for key in ["pan","separation"] {
+        if !has_arg(op,key) { continue }
+        let scale = if key == "pan" { 6400.0 } else { 64.0 }
+        let value = (edit_real(op,key,-1.0,1.0)?*scale).round().to_i64()
+        let raw = if value < 0 { (4294967296i64+value).to_u64() } else { value.to_u64() }
+        changes.insert(mixer_address(i,0,if key == "pan" { 0x1fc1 } else { 0x1fc2 }),raw)
+    }
+    let fx = has_arg(op,"mix") || has_arg(op,"enabled")
+    require_song(fx == has_arg(op,"slot"),"Supply slot with mix or enabled")?
+    if fx {
+        let slot = edit_int(op,"slot",63)?
+        let _ = slot_location(b,p,i,slot,false)?
+        if has_arg(op,"mix") { changes.insert(mixer_address(i,slot,0x1f01),(edit_real(op,"mix",0.0,1.0)?*12800.0).round().to_u64()) }
+        if has_arg(op,"enabled") { changes.insert(mixer_address(i,slot,0x1f00),if edit_flag(op,"enabled")? { 1 } else { 0 }) }
+    }
+    require_song(changes.len() > 0 || has_arg(op,"name"),"Supply at least one mix change")?
+    let params = p.events[desk.params]
+    let out = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    if has_arg(op,"name") {
+        let before = p.events[desk.headers[i]-1]
+        let at = if before.code == 204 { before.start } else { before.end }
+        out.push_bytes(b[0..at])
+        emit_text(mut out,204,display_name(op)?)
+        cursor = before.end
+    }
+    out.push_bytes(b[cursor..params.start])
+    out.push_bytes(mix_parameters(b,params,changes)?)
+    out.push_bytes(b[params.end..b.len()])
+    log.push(",\"insert\":$i,\"settings\":${op.encode()}")
+    edited_file(move out,p.channels.len())?
+}

@@ -1,0 +1,320 @@
+namespace fl_mcp
+
+// Each argument definition drives both the advertised JSON Schema and the
+// local validator. FL checks live indices and recording state separately.
+priv struct Arg {
+    key: str
+    kind: str
+    required: bool
+    low: i64 = 0
+    high: i64 = 0
+    description: str = ""
+}
+
+priv struct Tool {
+    name: str
+    description: str
+    read_only: bool
+    args: Vec<Arg>
+}
+
+priv fn int_arg(key: str, low: i64, high: i64, required: bool) -> Arg {
+    Arg { key: key.clone(), kind: "integer", required, low, high }
+}
+
+priv fn real_arg(key: str, low: i64, high: i64, required: bool) -> Arg {
+    Arg { key: key.clone(), kind: "number", required, low, high }
+}
+
+priv fn flag(key: str) -> Arg {
+    Arg { key: key.clone(), kind: "boolean", required: false }
+}
+
+priv fn words(key: str, description: str, required: bool) -> Arg {
+    Arg { key: key.clone(), kind: "string", required, description: description.clone() }
+}
+
+priv fn tool(name: str, description: str, read_only: bool, move args: Vec<Arg>) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), read_only, args: move args }
+}
+
+priv fn inventory() -> Vec<Tool> {
+    let pattern = int_arg("pattern", 1, 999, true)
+    let channel = int_arg("channel", 0, 4095, true)
+    let track = int_arg("track", 0, 999, true)
+    let slot = int_arg("slot", 0, 255, true)
+    let index = int_arg("index", 0, 4095, true)
+    let location = int_arg("slot", -1, 255, true)
+    let plugin = words("plugin", "Exact plugin name returned by the read tool", true)
+    let start = int_arg("start", 0, 1000000, false)
+    let limit = int_arg("limit", 1, 16, false)
+    let offset = int_arg("offset", 0, 255, false)
+    let volume = real_arg("volume", 0, 1, false)
+    let pan = real_arg("pan", -1, 1, false)
+    let name = words("name", "New display name", false)
+    [
+        tool("fl_status", "Read the active FL Studio project, tempo in BPM, transport, pattern and track counts. Start here.", true, []),
+        tool("fl_automation","Read native FL Studio 26 automation links and [beat, value] points by file channel. Choose a type 5 channel from fl_project. Positions are relative to the clip.",true,[
+            words("source","Absolute saved FLP path",true),channel.clone(),start.clone(),int_arg("limit",1,256,false)
+        ]),
+        tool("fl_saved_mixer","Inspect saved mixer routing, effects, levels and busy slots before proposing a mix. Insert 0 is Master. Use fl_mixer and fl_routes for live settings.",true,[
+            words("source","Absolute saved FLP path",true),start.clone(),int_arg("limit",1,64,false)
+        ]),
+        tool("fl_meter_audio","Measure a WAV in integrated LUFS, maximum momentary and short-term LUFS, sample and 4x true peak, nine spectral bands and dominant frequencies. Use seconds or 4/4 bars plus tempo_bpm. Up to one hour. Null loudness for silence or selections under 400 ms.",true,meter_args("meter")),
+        tool("fl_compare_audio","Compare two WAVs over a common duration, including loudness, true peaks and level-matched band differences. Plays A then reference inline by default, up to four seconds each. Use reference_start_seconds to align a different section. No gain is applied to the original files.",true,meter_args("compare")),
+        tool("fl_check_masking","Locate simultaneous low-frequency energy in aligned same-rate stems, such as kick and 808. Range defaults to 25–160 Hz. Reports shared spectral energy, time offsets and frequencies as listening cues.",true,meter_args("mask")),
+        tool("fl_edit_guide","Read the available saved-project edit operations, exact units and examples. Use with fl_preview_edit, fl_audition_edit and fl_write_edit.",true,[]),
+        tool("fl_preview_edit","Preview edits to an existing Playlist, Piano Roll, automation, sounds or effects. Read fl_edit_guide first. Returns preview_id and resulting project without writing.",true,edit_args("preview")),
+        tool("fl_write_edit","Recreate a previewed edit and publish a separate verified FLP. Never overwrites. The selected Playlist and existing patterns can be changed in the new version.",false,edit_args("write")),
+        tool("fl_audition_edit","Hear proposed edits including new samples, instruments or effects through a temporary FL Studio render. Existing saved and live projects stay intact. Use only trusted projects and plugins. Returns a preview_id, levels and inline audio or a new WAV.",false,edit_args("listen")),
+        tool("fl_library","Browse FL Studio's factory and user plugin database, presets, audio, packs and installed AU/VST bundles. Use trusted FST presets or samples for editing. Raw bundles are browse only. Paginate using next_start.",true,[
+            words("kind","instrument, effect, sample, installed, or all (default)",false),
+            words("query","Case-insensitive substring in the library path, such as FL Keys, Fruity Limiter or 808",false),
+            start.clone(),int_arg("limit",1,64,false)
+        ]),
+        tool("fl_checkpoint","Verify and copy a saved project into a numbered checkpoint or unused destination. External audio files are referenced in place. Never overwrites.",false,version_args(false)),
+        tool("fl_restore_checkpoint","Recover a verified checkpoint into a new editable version. Provide its source_sha256. Use fl_open_project to load the recovered version.",false,version_args(true)),
+        tool("fl_open_project","Ask FL Studio to reopen a trusted saved FLP. Requires a clean stopped session. Local plugins can run on open. Verify the new session before editing.",false,[
+            words("source","Absolute path of a trusted saved FLP",true),
+            words("expected_sha256","File digest from fl_project",true),
+            words("expected_session","Current session_id from fl_status",true)
+        ]),
+        tool("fl_render_stem","Render one isolated channel group, direct mixer inputs, Master-bound buses or Playlist tracks from a trusted FLP. Use bus scope for wet returns or to preserve sidechain triggers. Retains Master effects. Use identical start_bar and bars for aligned WAVs.",false,stem_args()),
+        tool("fl_render_audio", "Render a trusted saved 4/4 FL Studio 26 project through a separate FL instance. Optional pattern + pattern_bars + repeat isolates a loop. Defaults to the selected Playlist. Use start_bar (1-based) and bars, or start_seconds and seconds. With no range, render the full song. Returns levels and up to 8s inline audio by default. Optional destination saves the whole requested WAV. warmup_bars is silent pre-roll removed after rendering.", false, audio_args(true,false)),
+        tool("fl_listen", "Listen to an exported WAV. Supply wav plus start_seconds and seconds, or tempo_bpm with one-based start_bar and bars in 4/4. Defaults to 8s or the remainder if shorter. Returns inline audio up to 8s with levels. Optional destination extracts the entire selection to a new WAV.", false, audio_args(false,false)),
+        tool("fl_analyze_audio", "Measure an entire WAV or a range without returning audio. Checks quiet passages, full-scale samples, stereo correlation and levels. Choose window_seconds or window_bars (max 256 windows). For bar selections or windows provide a constant 4/4 tempo_bpm. Seconds start at 0, bars at 1.", true, audio_args(false,true)),
+        tool("fl_timeline", "Read live Song/Pattern mode, duration, PPQ, marker names and Playlist tracks (one-based, start defaults to 1). Use fl_project for exact saved clips.", true, [
+            int_arg("start", 1, 500, false), limit.clone(),
+        ]),
+        tool("fl_project", "Inspect a saved FL Studio 26 .flp locally. Read this before arranging. Lists file channel IDs, patterns, selected Playlist clips and markers. Optional pattern gives its notes. start is zero-based, limit defaults to 64.", true, [
+            words("source", "Absolute path of a trusted saved .flp project", true),
+            int_arg("pattern", 1, 999, false), start.clone(), int_arg("limit", 1, 256, false),
+        ]),
+        tool("fl_preview_arrangement", "Preview a separate editable Playlist arrangement for a saved 4/4 FL Studio 26 project. Provide source plus either name and clips inline or score_file. Reuse patterns or add new ones. Returns a preview_id and duration without writing. Clip pages use start 0 and limit 128 by default.", true, arrangement_args(false)),
+        tool("fl_write_arrangement", "Write a new FL Studio 26 project with the same source and score_file or inline score, plus preview_id and destination. Keeps existing arrangements. Never overwrites a file. Open the returned .flp to load it in FL Studio.", false, arrangement_args(true)),
+        tool("fl_transport", "Play, stop, or switch playback mode. Does not arm recording.", false, [
+            words("action", "play, stop, pattern or song", true),
+        ]),
+        tool("fl_set_tempo", "Set project tempo in BPM. Returns the previous and current BPM.", false, [
+            real_arg("bpm", 20, 300, true),
+        ]),
+        tool("fl_patterns", "List pattern slots, including the active pattern. Defaults to start 1 and limit 8.", true, [
+            int_arg("start", 1, 999, false), limit.clone(),
+        ]),
+        tool("fl_select_pattern", "Switch the active pattern by its one-based number. Can select an unused slot.", false, [pattern.clone()]),
+        tool("fl_rename_pattern", "Rename the active pattern only if its number still matches.", false, [
+            pattern.clone(), words("name", "New pattern name", true),
+        ]),
+        tool("fl_channels", "Read global Channel Rack IDs, levels, routing and step rows for the active pattern. Defaults to 8 channels from start 0, 16 steps from offset 0. x means hit and . means rest.", true, [
+            start.clone(), limit.clone(), offset.clone(), int_arg("length", 1, 64, false),
+        ]),
+        tool("fl_rhythm", "Preview an evenly spaced Euclidean rhythm locally. Rotate right by the optional number of steps. Does not edit FL Studio.", true, [
+            int_arg("length", 1, 64, true), int_arg("hits", 0, 64, true), int_arg("rotate", 0, 63, false),
+        ]),
+        tool("fl_steps", "Read the active step sequencer row and each hit's MIDI pitch and velocity. Defaults to 16 steps starting at offset 0.", true, [
+            pattern.clone(), channel.clone(), offset.clone(), int_arg("length", 1, 64, false),
+        ]),
+        tool("fl_set_steps", "Edit a row of the active step sequencer. First read fl_channels. Supply equal-length expected and steps strings for the same zero-based offset. Other steps stay intact.", false, [
+            pattern.clone(), channel.clone(), offset, words("expected", "Current row segment using x and .", true),
+            words("steps", "x sets a hit, . clears it, - preserves the step", true),
+        ]),
+        tool("fl_set_step", "Set velocity and/or MIDI pitch on an existing hit. Step and channel are zero-based.", false, [
+            pattern, channel.clone(), int_arg("step", 0, 255, true), int_arg("pitch", 0, 127, false),
+            int_arg("velocity", 1, 127, false),
+        ]),
+        tool("fl_set_channel", "Change one or more Channel Rack settings by global ID. Normalized volume, pan -1 left to 1 right. Track 0 routes to Master.", false, [
+            channel, name.clone(), volume.clone(), pan.clone(), flag("muted"), int_arg("track", 0, 999, false),
+        ]),
+        tool("fl_mixer", "Read faders, pan, mute, stereo separation and instantaneous left/right peaks (1 is 0 dBFS). Track 0 is Master. Defaults to start 0 and limit 8.", true, [start.clone(), limit.clone()]),
+        tool("fl_set_mixer", "Change mixer settings. Track 0 is Master. Supply volume_db alone while stopped, or solo alone for non-Master. Otherwise use normalized volume, pan, mute and stereo separation.", false, [
+            track.clone(), name, volume, pan, flag("muted"), real_arg("separation", -1, 1, false), flag("solo"), real_arg("volume_db",-60,5,false),
+        ]),
+        tool("fl_routes","List incoming and outgoing mixer sends, sidechains and Master connection. Levels are normalized.",true,[track.clone()]),
+        tool("fl_set_route","Edit one connection while stopped. Send retains other routes. Bus removes only the direct Master send. Sidechain enables a zero-audio route for a receiving processor. Off disconnects one route. Read fl_routes first.",false,[
+            int_arg("track",1,999,true),int_arg("target",0,999,true),words("mode","bus, send, sidechain or off",true),real_arg("level",0,1,false)
+        ]),
+        tool("fl_mix_snapshot","Store a unique named live mix in the controller session. Includes inserts, routes, effect bypass/mix and rack. Optional include_parameters captures exposed effect knobs. Clear solos first.",false,[
+            words("name","Snapshot name",true),flag("include_parameters")
+        ]),
+        tool("fl_mix_snapshots","List available snapshots and the session_id for this loaded project. Snapshots expire on reload.",true,[]),
+        tool("fl_compare_mix","Compare snapshot name with current mix or other named snapshot. Values list group, index, property, A and B.",true,[
+            words("name","Snapshot A",true),words("other","Snapshot B, default current mix",false),start.clone(),int_arg("limit",1,64,false)
+        ]),
+        tool("fl_recall_mix","Recall a named snapshot while stopped and verify the result. Supply the current session_id as expected_session. Clear solos first.",false,[
+            words("name","Snapshot name",true),words("expected_session","Session ID from fl_mix_snapshots",true)
+        ]),
+        tool("fl_presets","List exposed presets for a loaded plugin. Use index=channel and slot=-1 for instruments. Some plugins omit internal names.",true,[index.clone(),location.clone(),start.clone(),limit.clone()]),
+        tool("fl_change_preset","Step forward or backward through the loaded plugin presets while stopped. This can replace unsaved plugin settings.",false,[
+            index.clone(),location.clone(),plugin.clone(),words("direction","next or previous",true)
+        ]),
+        tool("fl_save_project","Request FL Studio to save the open session. new_version asks for a numbered version. current overwrites the named project. Verify the saved file separately with fl_project.",false,[
+            words("expected_session","Current session_id from fl_status",true),words("mode","new_version or current",true)
+        ]),
+        tool("fl_effects", "List occupied mixer effect slots with their zero-based IDs, mix levels and enabled states. Track 0 is Master.", true, [track.clone()]),
+        tool("fl_set_effect", "Change the wet mix and/or enabled state of an existing effect. Read fl_effects first.", false, [
+            track, slot, plugin.clone(), flag("enabled"), real_arg("mix", 0, 1, false),
+        ]),
+        tool("fl_parameters", "Inspect a loaded plugin. Use slot -1 and global channel index for instruments. For effects use mixer track index and zero-based slot. Defaults to start 0 and limit 8.", true, [
+            index.clone(), location.clone(), start, limit,
+        ]),
+        tool("fl_set_parameter", "Adjust a plugin parameter using its normalized value and exact plugin name from fl_parameters. Slot -1 means instrument, otherwise use zero-based effect slot.", false, [
+            index, location, plugin, int_arg("parameter_id", 0, 1000000, true), real_arg("value", 0, 1, true),
+        ]),
+    ]
+}
+
+priv fn quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn property(a: Arg) -> str {
+    if a.key == "operations" { return edit_schema(a) }
+    if a.kind == "ids" {
+        return "\"${a.key}\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":${a.low},\"maximum\":${a.high}},\"minItems\":1,\"maxItems\":256,\"uniqueItems\":true,\"description\":${quote(a.description)}}"
+    }
+    if a.kind == "array" { return array_schema(a) }
+    let s = "\"${a.key}\":{\"type\":\"${a.kind}\""
+    if a.kind == "integer" || a.kind == "number" {
+        s.push(",\"minimum\":${a.low},\"maximum\":${a.high}")
+    }
+    if a.kind == "string" {
+        let cap: u64 = if a.key == "source" || a.key == "destination" || a.key == "wav" || a.key == "reference" || a.key == "score_file" || a.key == "edits_file" { 1023 } else { 64 }
+        s.push(",\"minLength\":1,\"maxLength\":$cap,\"description\":${quote(a.description)}")
+        if a.key == "action" { s.push(r#","enum":["play","stop","song","pattern"]"#) }
+        if a.key == "steps" { s.push(r#","pattern":"^[x.-]+$""#) }
+        if a.key == "expected" { s.push(r#","pattern":"^[x.]+$""#) }
+    }
+    s.push("}")
+    s
+}
+
+priv fn describe(t: Tool) -> str {
+    let props = [property(a) for a in t.args]
+    let required = [a.key.clone() for a in t.args if a.required]
+    let result = "{\"name\":${quote(t.name)},\"description\":${quote(t.description)},"
+    result.push(r#""inputSchema":{"type":"object","additionalProperties":false,"properties":{"#)
+    result.push(std.text.join(props, ","))
+    result.push("},\"required\":${std.json.encode(required)}},")
+    result.push("\"annotations\":{\"readOnlyHint\":${t.read_only},\"openWorldHint\":false}}")
+    result
+}
+
+priv fn tool_list(tools: Vec<Tool>) -> str {
+    let rows = [describe(t) for t in tools]
+    std.text.join(rows, ",")
+}
+
+priv fn valid_string(key: str, value: str) -> bool {
+    if key == "source" || key == "destination" {
+        if value.len() >= 1024 || !value.starts_with("/") || !(value.ends_with(".flp") || value.ends_with(".FLP")) { return false }
+    } else if key == "wav" || key == "reference" {
+        if value.len() >= 1024 || !value.starts_with("/") || !(value.ends_with(".wav") || value.ends_with(".WAV")) { return false }
+    } else if key == "score_file" {
+        if value.len() >= 1024 || !value.starts_with("/") || !value.ends_with(".score.json") { return false }
+    } else if key == "edits_file" {
+        if value.len() >= 1024 || !value.starts_with("/") || !value.ends_with(".edits.json") { return false }
+    } else if value.trim().is_empty() || std.text.char_count(value) > 64 { return false }
+    if key == "action" {
+        return value == "play" || value == "stop" || value == "song" || value == "pattern"
+    }
+    for c in value.chars() {
+        if c < 32 || c == 127 { return false }
+        if key == "steps" || key == "expected" {
+            if c != 'x' && c != '.' && !(key == "steps" && c == '-') { return false }
+        }
+    }
+    true
+}
+
+priv fn validate(t: Tool, args: std.json.Value) -> str {
+    if !args.is_object() { return "Expected an arguments object" }
+    let found: u64 = 0
+    let optional: u64 = 0
+    for a in t.args {
+        let .Some(v) = args.get_view(a.key) else {
+            if a.required { return "Missing required argument ${a.key}" }
+            continue
+        }
+        found += 1
+        if !a.required { optional += 1 }
+        if a.kind == "ids" {
+            if !v.is_array() || v.len() == 0 || v.len() > 256 { return "Expected 1–256 IDs" }
+            let seen: Set<u64> = Set.new()
+            for i in 0..v.len() {
+                let n = (v.at(i) ?? .Null).as_u64() ?? std.u64.MAX
+                if n < a.low.to_u64() || n > a.high.to_u64() || seen.contains(n) { return "Invalid or duplicate ID" }
+                let _ = seen.insert(n)
+            }
+        } else if a.kind == "array" {
+            if !v.is_array() || v.len() < 1 || v.len() > a.high.to_u64() { return "Invalid array size for ${a.key}" }
+        } else if a.kind == "integer" {
+            let .Some(n) = v.as_i64() else { return "Expected an integer for ${a.key}" }
+            if n < a.low || n > a.high { return "${a.key} must be in ${a.low}..${a.high}" }
+        } else if a.kind == "number" {
+            let .Some(n) = v.as_f64() else { return "Expected a number for ${a.key}" }
+            if n < a.low.to_f64() || n > a.high.to_f64() { return "${a.key} must be in ${a.low}..${a.high}" }
+        } else if a.kind == "boolean" {
+            if !v.is_bool() { return "Expected true or false for ${a.key}" }
+        } else {
+            let .Some(s) = v.as_str_view() else { return "Expected text for ${a.key}" }
+            let key = if a.key == "destination" && audio_tool(t.name) { "wav" } else { a.key.clone() }
+            if !valid_string(key, s) { return "Invalid ${a.key}. ${a.description}" }
+        }
+    }
+    if found != args.len() { return "Unknown or repeated argument" }
+    if t.name == "fl_set_mixer" && (has_arg(args,"solo") || has_arg(args,"volume_db")) && optional != 1 { return "Set solo or volume_db separately" }
+    if t.name == "fl_set_route" {
+        let mode = as_text(args,"mode")
+        if mode != "send" && mode != "bus" && mode != "sidechain" && mode != "off" { return "Expected send, bus, sidechain or off" }
+        if unsigned(args,"track") == unsigned(args,"target") { return "Mixer self-routing is forbidden" }
+    }
+    if t.name == "fl_save_project" && as_text(args,"mode") != "new_version" && as_text(args,"mode") != "current" { return "Choose new_version or current" }
+    if t.name == "fl_change_preset" && as_text(args,"direction") != "next" && as_text(args,"direction") != "previous" { return "Choose next or previous" }
+    if t.name == "fl_preview_edit" || t.name == "fl_write_edit" || t.name == "fl_audition_edit" {
+        let problem = check_edit_args(args)
+        if !problem.is_empty() { return problem }
+    }
+    if audio_tool(t.name) { return validate_audio(t.name,args) }
+    if t.name == "fl_preview_arrangement" || t.name == "fl_write_arrangement" { return score_input(args) }
+    if optional == 0 && (t.name == "fl_set_step" || t.name == "fl_set_channel" ||
+        t.name == "fl_set_mixer" || t.name == "fl_set_effect") {
+        return "Provide at least one setting to change"
+    }
+    if t.name == "fl_steps" || t.name == "fl_channels" {
+        let length = field(args, "length").as_u64() ?? 16
+        if unsigned(args, "offset") + length > 256 { return "Step range must end before 256" }
+    }
+    if t.name == "fl_set_steps" {
+        let steps = field(args, "steps").len()
+        if steps != field(args, "expected").len() { return "Expected and steps must have equal length" }
+        if steps + unsigned(args, "offset") > 256 { return "Step range must end before 256" }
+    }
+    ""
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn unsigned(v: std.json.Value, key: str) -> u64 {
+    field(v, key).as_u64() ?? 0
+}
+
+priv fn rhythm(length: u64, hits: u64, rotate: u64) -> str {
+    let row = ""
+    for i in 0..length {
+        let step = (i + length - rotate % length) % length
+        row.push(if step * hits % length < hits { "x" } else { "." })
+    }
+    row
+}
+
+test "four on the floor and a rotated triplet" {
+    assert rhythm(16, 4, 0) == "x...x...x...x..."
+    assert rhythm(8, 3, 1) == ".x..x..x"
+}
+
+test "catalog is JSON" {
+    let catalog = tool_list(inventory())
+    assert std.json.Value.parse("[${catalog}]")?.len() == inventory().len()
+}

@@ -1,0 +1,124 @@
+namespace fl_mcp
+
+priv fn bar_tick(op: std.json.Value,p: Project) -> u64 fails { SongError } {
+    ((edit_real(op,"bar",1.0,4096.0)?-1.0)*(4*p.ppq).to_f64()).round().to_u64()
+}
+
+priv fn bar_duration(op: std.json.Value,p: Project) -> u64 fails { SongError } {
+    let duration = (edit_real(op,"bars",0.0,4096.0)?*(4*p.ppq).to_f64()).round().to_u64()
+    require_song(duration > 0,"A clip must be at least one tick long")?
+    duration
+}
+
+priv fn basic_clip(item: u64,track: u64,start: u64,length: u64,id: u64) -> std.bytes.Bytes {
+    let row = std.bytes.Bytes.zeroed(88)
+    row.put_u32_le(0,start.to_u32())
+    row.put_u16_le(4,20480)
+    row.put_u16_le(6,item.to_u16())
+    row.put_u32_le(8,length.to_u32())
+    row.put_u16_le(12,(500-track).to_u16())
+    row.put_u16_le(16,120)
+    row.put_u16_le(18,64)
+    row.put_u16_le(20,25664)
+    row.put_u16_le(22,32896)
+    if item > 20480 { row.put_u32_le(28,length.to_u32()) }
+    else {
+        // For an untrimmed automation item both source offsets are -1.0f.
+        row.put_u32_le(24,3212836864)
+        row.put_u32_le(28,3212836864)
+    }
+    row.put_u32_le(32,id.to_u32())
+    row.put_u32_le(52,1065353216)
+    row.put_u64_le(64,4607182418800017408)
+    row.put_u32_le(76,4294967295)
+    row
+}
+
+// Keep other native rows, including unrelated overlaps, in their original order.
+// Only newly placed clips must be clear of other items on the same lane.
+priv fn playlist_rows(b: [u8],p: Project,skip: u64,row: [u8],check_space: bool) -> std.bytes.Bytes fails { SongError } {
+    let e = p.events[p.active_clips]
+    let n = (e.end-e.data)/88
+    require_song(n <= 65536 && (skip < n || row.is_empty() || n < 65536),"Too many clips for Playlist editing")?
+    require_song(row.len() == 88 || row.is_empty(),"Invalid clip record")?
+    let packed = std.bytes.Bytes.with_capacity(e.end-e.data+88)
+    let start = if row.is_empty() { 0 } else { dword(row,0) }
+    let length = if row.is_empty() { 0 } else { dword(row,8) }
+    require_song(start+length <= 4096*4*p.ppq,"Clip would extend past 4096 bars")?
+    let sent = row.is_empty()
+    for i in 0..n {
+        let at = e.data + i*88
+        let t = dword(b,at)
+        if i == skip {
+            if !sent && !check_space { packed.push_bytes(row); sent = true }
+            continue
+        }
+        if check_space && !row.is_empty() && word(b,at+12) == word(row,12) {
+            require_song(start+length <= t || t+dword(b,at+8) <= start,
+                "This placement overlaps clip $i. Choose a free time or track")?
+        }
+        if !sent && check_space && (start < t || (start == t && word(row,12) > word(b,at+12))) {
+            packed.push_bytes(row)
+            sent = true
+        }
+        packed.push_bytes(b[at..at+88])
+    }
+    if !sent { packed.push_bytes(row) }
+    let data = std.bytes.Bytes.new()
+    emit_data(mut data,233,packed)
+    data
+}
+
+priv fn clip_edit(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes fails { SongError } {
+    let add = as_text(op,"op") == "add_clip"
+    let e = p.events[p.active_clips]
+    let count = (e.end-e.data)/88
+    let id = if add { count } else { edit_int(op,"clip",65535)? }
+    let mode = if add { "add" } else { as_text(op,"mode") }
+    if add { shape(op,["op","pattern","bar","track","bars","muted"])? }
+    else if mode == "delete" { shape(op,["op","clip","mode"])? }
+    else {
+        require_song(mode == "copy" || mode == "move" || mode == "update","Expected clip mode copy, move, update or delete")?
+        shape(op,["op","clip","mode","bar","track","bars","pattern","muted"])?
+        require_song(op.len() > 3,"Supply a clip change")?
+    }
+    require_song(add || id < count,"Clip index outside selected Playlist. Read fl_project")?
+    let skip = if mode == "copy" { count } else { id }
+    let row = std.bytes.Bytes.new()
+    if !add && mode != "delete" {
+        let at = e.data+id*88
+        row.push_bytes(b[at..at+88])
+        if mode == "copy" { row.put_u32_le(32,(count+1).to_u32()); row.put_u16_le(14,0) }
+    }
+    if add || has_arg(op,"pattern") {
+        let pat = bounded(op,"pattern",999)?
+        require_song(p.playable.contains(pat),"Missing or empty pattern $pat")?
+        if add {
+            row = basic_clip(20480+pat,bounded(op,"track",500)?,bar_tick(op,p)?,bar_duration(op,p)?,count+1)
+        } else {
+            require_song(word(row,6) > word(row,4),"Cannot replace an audio or automation clip with a pattern")?
+            row.put_u16_le(6,(20480+pat).to_u16())
+        }
+    }
+    if has_arg(op,"bar") { row.put_u32_le(0,bar_tick(op,p)?.to_u32()) }
+    if has_arg(op,"track") { row.put_u16_le(12,(500-bounded(op,"track",500)?).to_u16()) }
+    if has_arg(op,"bars") {
+        require_song(word(row,6) > word(row,4),"Resizing is supported for pattern clips only")?
+        let length = bar_duration(op,p)?
+        let left = dword(row,24)
+        require_song(left < 16777216,"Unsupported source window on this pattern")?
+        row.put_u32_le(8,length.to_u32())
+        row.put_u32_le(28,(left+length).to_u32())
+    }
+    if has_arg(op,"muted") {
+        let was = word(row,18)
+        let flag = if edit_flag(op,"muted")? { 8192u64 } else { 0u64 }
+        row.put_u16_le(18,(was - (was/8192%2)*8192 + flag).to_u16())
+    }
+    let placing = add || mode == "copy" || has_arg(op,"bars") || has_arg(op,"bar") || has_arg(op,"track")
+    let result = playlist_rows(b,p,skip,row,placing)?
+    log.push(",\"mode\":${quote(mode)}")
+    if !add { log.push(",\"source_index\":$id") }
+    if !row.is_empty() { log.push(",\"result\":${clip_summary(row,0,p.ppq*4)}") }
+    splice(b,e.start,e.end,result,p.channels.len())?
+}

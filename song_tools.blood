@@ -1,0 +1,86 @@
+namespace fl_mcp
+
+priv fn collection(key: str, required: bool, high: i64, info: str) -> Arg {
+    Arg { key: key.clone(), kind: "array", required, high, description: info.clone() }
+}
+
+priv fn score_args(required: bool) -> Vec<Arg> {
+    [
+        words("name", "Name of the new arrangement. Required for inline scores.", required),
+        collection("clips", required, 2048, "Required for inline scores. One-based bar, track and pattern. bars is one clip window. Use repeat for consecutive copies."),
+        collection("patterns", false, 128, "Optional new patterns with unused IDs. Supply either notes or from_pattern. Use from_pattern with optional file channels and semitone transpose to split an existing loop. Notes are [file_channel, zero_based_16th, MIDI_pitch, velocity, length_in_16ths]. Zero length means step hit, positive means Piano Roll and allows fractional 16ths."),
+        collection("tracks", false, 500, "Optional Playlist track names and RGB colors. Track 1 is the top row."),
+        collection("sections", false, 256, "Optional named time markers, in ascending bar order."),
+        real_arg("tempo_bpm", 20, 300, false),
+    ]
+}
+
+priv fn arrangement_args(write: bool) -> Vec<Arg> {
+    let args = [
+        words("source", "Absolute path of a trusted saved FL Studio 26 .flp, 4/4. Unsaved edits are not in a file.", true),
+        words("score_file", "Optional absolute .score.json path for a reusable score up to 1 MiB. File contains name, clips and any patterns, tracks, sections or tempo_bpm. Omit inline score fields when using this.", false),
+    ]
+    for arg in score_args(false) { args.push(arg.clone()) }
+    if write {
+        args.push(words("destination", "New absolute .flp path. No overwrite. Prefer the source directory when samples are relative.", true))
+        args.push(words("preview_id", "Exact preview_id from fl_preview_arrangement with the same source and score.", true))
+    } else {
+        args.push(int_arg("start",0,8191,false))
+        args.push(int_arg("limit",1,256,false))
+    }
+    args
+}
+
+priv fn score_input(args: std.json.Value) -> str {
+    if args.get_view("score_file").is_some() {
+        for a in score_args(false) {
+            if args.get_view(a.key).is_some() { return "Choose either score_file or inline score fields" }
+        }
+    } else if args.get_view("name").is_none() || args.get_view("clips").is_none() {
+        return "Provide name and clips or a .score.json score_file"
+    }
+    ""
+}
+
+priv fn read_score(path: str) -> std.json.Value needs { ProjectIO } fails { SongError } {
+    let size = ProjectIO.size(path)
+    require_song(size >= 2 && size <= 1048576, "Expected a regular .score.json file of at most 1 MiB, no symlink")?
+    let buf = std.bytes.Bytes.zeroed(size.to_u64())
+    let got = ProjectIO.read(path, mut buf.slice_mut(0,size.to_u64()))
+    require_song(got == size, "Could not read the score consistently. Preview again")?
+    let score = std.json.Value.parse(buf.to_str() ?? "") ?? .Null
+    let problem = validate(tool("score", "", true, score_args(true)), score)
+    require_song(problem.is_empty(), "Invalid score file. $problem")?
+    score
+}
+
+priv fn file_tool(name: str) -> bool {
+    name == "fl_library" || name == "fl_project" || name == "fl_preview_arrangement" || name == "fl_write_arrangement" ||
+    name == "fl_edit_guide" || name == "fl_preview_edit" || name == "fl_write_edit" || name == "fl_saved_mixer" || name == "fl_automation"
+}
+
+priv fn array_schema(a: Arg) -> str {
+    let obj = r#"{"type":"object","additionalProperties":false,"#
+    let label = r#""name":{"type":"string","minLength":1,"maxLength":64}"#
+    let color = r#""color":{"type":"string","pattern":"^#[0-9a-fA-F]{6}$"}"#
+    let track = r#""track":{"type":"integer","minimum":1,"maximum":500}"#
+    let bar = r#""bar":{"type":"integer","minimum":1,"maximum":4096}"#
+    let pattern = r#""pattern":{"type":"integer","minimum":1,"maximum":999}"#
+    let items = if a.key == "clips" {
+        let head = "$obj\"required\":[\"track\",\"bar\",\"pattern\",\"bars\"],\"properties\":{$track,$bar,$pattern,"
+        head.push(r#""bars":{"type":"integer","minimum":1,"maximum":1024},"repeat":{"type":"integer","minimum":1,"maximum":256}}}"#)
+        head
+    } else if a.key == "patterns" {
+        let head = "$obj\"required\":[\"pattern\",\"name\"],\"properties\":{$pattern,$label,$color,"
+        head.push(r#""from_pattern":{"type":"integer","minimum":1,"maximum":999,"description":"Copy notes from this saved pattern. Excludes automation. Omit notes."},"#)
+        head.push(r#""channels":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"integer","minimum":0,"maximum":65535},"description":"File channel IDs to keep from from_pattern. Defaults to all."},"#)
+        head.push(r#""transpose":{"type":"integer","minimum":-24,"maximum":24,"description":"Optional semitone shift for from_pattern."},"#)
+        head.push(r#""notes":{"type":"array","minItems":1,"maxItems":4096,"items":{"type":"array","minItems":5,"maxItems":5,"items":{"type":"number","minimum":0,"maximum":16384}}}}}"#)
+        head
+    } else if a.key == "tracks" {
+        "$obj\"required\":[\"track\",\"name\"],\"properties\":{$track,$label,$color}}"
+    } else {
+        "$obj\"required\":[\"bar\",\"name\"],\"properties\":{$bar,$label}}"
+    }
+    "\"${a.key}\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":${a.high},\"description\":${quote(a.description)},\"items\":$items}"
+}

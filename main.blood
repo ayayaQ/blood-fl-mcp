@@ -1,0 +1,187 @@
+namespace fl_mcp
+
+extern service Mac {
+    fn ensure() -> i32 = "fl_midi_ensure"
+    fn exchange(data: [u8], mut out: [u8]) -> i32 = "fl_midi_exchange"
+}
+
+priv const MAX_LINE: u64 = 262144
+priv const TIMEOUT: str = "No confirmed reply from FL Studio. Open FL Studio, enable MIDI output and remote control, then refresh the MIDI device list. Blood FL MCP must be enabled with matching input and output port numbers. Read back state before retrying any edit."
+
+// JSON is already escaped here. Convert non-ASCII scalars to ASCII JSON
+// escapes so every payload byte is a legal MIDI 1.0 data byte.
+priv fn seven_bit(json: str) -> str {
+    let data = std.bytes.Bytes.new()
+    for c in json.chars() {
+        let n = c.to_u64()
+        if n < 128 {
+            data.push_byte(n.to_u8())
+        } else if n <= 65535 {
+            data.push_str("\\u")
+            data.push_hex(n, 4, .Lower)
+        } else {
+            data.push_str("\\u")
+            data.push_hex(55296 + (n - 65536) / 1024, 4, .Lower)
+            data.push_str("\\u")
+            data.push_hex(56320 + (n - 65536) % 1024, 4, .Lower)
+        }
+    }
+    data.to_str() ?? ""
+}
+
+priv fn exchange(id: str, name: str, args: str, modern: bool) -> str needs { Mac, std.sys.Clock } {
+    // FL attaches to newly published virtual ports asynchronously. Only
+    // the side-effect-free readiness probe may be sent more than once.
+    let buf_out = std.bytes.Bytes.new()
+    buf_out.resize(65535, 0)
+    let start = std.sys.Clock.now()
+    while true {
+        let n = Mac.exchange("?", mut buf_out.slice_mut(0, 65535))
+        if n == 5 && (std.text.from_utf8_slice(buf_out.view_of()[0..5]) ?? "") == "ready" { break }
+        if n == -1 { return tool_output(id, "CoreMIDI is unavailable", true, modern) }
+        if std.sys.Clock.now() - start > 3000000000 {
+            return tool_output(id, TIMEOUT, true, modern)
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    let expires = std.sys.Clock.wall().ns / 1000000 + 2500
+    let body = seven_bit("{\"name\":${quote(name)},\"arguments\":$args,\"expires\":$expires}")
+    let count = Mac.exchange(body, mut buf_out.slice_mut(0, 65535))
+    if count == -2 { return tool_output(id, TIMEOUT, true, modern) }
+    if count == -3 { return tool_output(id, "Command is too large for the MIDI bridge", true, modern) }
+    if count <= 0 || count > 65535 {
+        return tool_output(id, "CoreMIDI is unavailable. Check the Blood FL MCP ports.", true, modern)
+    }
+    buf_out.resize(count.to_u64(), 0)
+    decode_reply(id, buf_out.to_str() ?? "", modern)
+}
+
+priv fn preset_transition(id: str,args: str,modern: bool) -> str needs { Mac,std.sys.Clock } {
+    let first = exchange(id,"fl_change_preset",args,modern)
+    let reply = field(field(std.json.Value.parse(first) ?? .Null,"result"),"structuredContent")
+    if !reply.is_object() { return first }
+    let a = std.json.Value.parse(args) ?? .Null
+    let request = "{\"index\":${unsigned(a,"index")},\"slot\":${field(a,"slot").encode()},\"limit\":1}"
+    let plugin = as_text(reply,"plugin")
+    let session = as_text(reply,"session_id")
+    let before = as_text(reply,"before")
+    let after = ""
+    let confirmed = false
+    for _ in 0..8u64 {
+        std.sys.Clock.sleep(std.time.millis(125))
+        let result = exchange(id,"fl_presets",request,modern)
+        let status = field(field(std.json.Value.parse(result) ?? .Null,"result"),"structuredContent")
+        if !status.is_object() || as_text(status,"plugin") != plugin || as_text(status,"session_id") != session { break }
+        after = as_text(status,"current")
+        if !after.is_empty() && after != before { confirmed = true; break }
+    }
+    let body = "{\"plugin\":${quote(plugin)},\"before\":${quote(before)},\"after\":${quote(after)},\"requested\":${quote(as_text(a,"direction"))},\"name_change_confirmed\":$confirmed"
+    if !confirmed { body.push(",\"verify\":\"The plugin did not report a new name. Inspect fl_parameters before trying another change.\"") }
+    body.push("}")
+    tool_output(id,body,false,modern)
+}
+
+priv fn process_line(line: str, tools: Vec<Tool>, offline: bool) -> str needs { Mac, ProjectIO, AudioIO, std.sys.Clock } {
+    match handle(line, tools) {
+        .Silent => "",
+        .Reply(text) => text.clone(),
+        .Call { id, name, args, modern } => {
+            if name == "fl_checkpoint" || name == "fl_restore_checkpoint" || name == "fl_open_project" {
+                let obj = std.json.Value.parse(args) ?? .Null
+                let data = try {
+                    if name == "fl_open_project" { open_in_studio(obj,offline)? }
+                    else { checkpoint(obj,name == "fl_restore_checkpoint")? }
+                } catch { SongError.Invalid { reason } => return tool_output(id,reason,true,modern), }
+                return tool_output(id,data,false,modern)
+            }
+            if audio_tool(name) {
+                let obj = std.json.Value.parse(args) ?? .Null
+                let media = try { audio_call(name,obj,offline)? } catch {
+                    SongError.Invalid { reason } => return tool_output(id,reason,true,modern),
+                }
+                return media_output(id,media.report,false,modern,media.audio)
+            }
+            if file_tool(name) {
+                let obj = std.json.Value.parse(args) ?? .Null
+                let summary = try { project_call(name, obj)? } catch {
+                    SongError.Invalid { reason } => return tool_output(id, reason, true, modern),
+                }
+                return tool_output(id, summary, false, modern)
+            }
+            if offline { return tool_output(id, "MIDI disabled for offline testing", true, modern) }
+            if name == "fl_change_preset" { return preset_transition(id,args,modern) }
+            exchange(id, name, args, modern)
+        },
+    }
+}
+
+priv fn emit(move text: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if text.is_empty() { return true }
+    text.push("\n")
+    std.sys.Stdio.write_out_or_broken_pipe(text)?
+}
+
+priv fn serve(tools: Vec<Tool>, offline: bool)
+    needs { std.sys.Stdio, std.sys.Clock, Mac, ProjectIO, AudioIO } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let row = std.bytes.Bytes.new()
+    let dropping = false
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for b in chunk.view_of() {
+            if b == 10 {
+                if !dropping && row.len() > 0 {
+                    let line = row.to_str() ?? ""
+                    if !emit(process_line(line, tools, offline))? { return }
+                }
+                row.clear()
+                dropping = false
+            } else if !dropping {
+                if row.len() >= MAX_LINE {
+                    dropping = true
+                    if !emit(rpc_error("null", -32600, "MCP line exceeds 256 KiB"))? { return }
+                } else {
+                    row.push_byte(b)
+                }
+            }
+        }
+        chunk.clear()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let tools = inventory()
+    let option = args.get_cloned(0) ?? ""
+    if option == "--help" {
+        std.sys.Stdio.eprintln("blood-fl-mcp [--status | --offline | --help]\nNo arguments: serve MCP on stdin/stdout.")
+        return 0
+    }
+    if args.len() > 1 || !(option.is_empty() || option == "--offline" || option == "--status") {
+        std.sys.Stdio.eprintln("Use --help to see the available options")
+        return 2
+    }
+    let offline = option == "--offline"
+    provide { Mac, ProjectIO, AudioIO } {
+        if !offline && Mac.ensure() != 0 {
+            std.sys.Stdio.eprintln("Could not create Blood FL MCP ports. Check CoreMIDI.")
+        }
+        if option == "--status" {
+            let reply = exchange("1", "fl_status", "{}", false)
+            let obj = std.json.Value.parse(reply) ?? .Null
+            let data = field(obj, "result")
+            let message = field(data, "content").at(0) ?? .Null
+            let _ = emit(as_text(message, "text"))?
+            if field(data, "isError").as_bool() ?? true { return 1 }
+            return 0
+        }
+        serve(tools, offline)?
+        0
+    }
+}
+
+test "MIDI encoding preserves Unicode and surrogate pairs" {
+    let s = "Café 🎛"
+    let ascii = seven_bit(quote(s))
+    for i in 0..ascii.len() { assert ascii.byte(i) < 128 }
+    assert std.json.decode<str>(ascii)? == s
+}
