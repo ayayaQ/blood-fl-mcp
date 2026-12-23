@@ -5,7 +5,7 @@ import sys
 import time
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "controller"))
 for name in ("device", "channels", "mixer", "patterns", "midi", "general", "transport", "plugins", "playlist", "arrangement"):
@@ -125,7 +125,7 @@ class Project(unittest.TestCase):
         a.plugins.nextPreset=Mock()
         a.plugins.prevPreset=Mock()
         self.assertEqual(a.call("fl_presets",dict(index=0,start=1,limit=1))['presets'],
-                         [dict(preset=1,name="Preset 1")])
+                         [dict(preset=1,name="Preset 1",preset_id="1:Preset 1")])
         args=dict(index=0,slot=-1,plugin="Echo",direction="next")
         with self.assertRaises(ValueError):
             a.call("fl_change_preset",dict(args,plugin="stale"))
@@ -263,6 +263,200 @@ class Project(unittest.TestCase):
         self.call("fl_set_mixer", track=0, volume=0.2, pan=0.3, separation=0.6, muted=True, name="Mix")
         self.assertEqual(self.master, dict(vol=0.2, pan=0.3, sep=0.6, muted=True, name="Mix"))
         self.assertEqual(len(self.call("fl_mixer")["tracks"]), 3)
+
+    def test_deferred_readback_consistency_and_single_write(self):
+        self.fx["param"] = 0
+        a.plugins.getPluginName = lambda *args: "Fruity parametric EQ 2"
+        a.plugins.getParamValueString = lambda *args: "35Hz"
+        a.plugins.setParamValue = Mock()
+        target = dict(index=0, slot=2, plugin="Fruity Parametric EQ 2", parameter_id=0, value=.079)
+        reading = a.call("fl_parameters", dict(index=0, slot=2))
+        with patch.object(a.controls.time, "monotonic", side_effect=[0, .1, .2, .3, .4]):
+            receipt = a.call("fl_set_parameter", dict(target, instance_id=reading["instance_id"]))
+            self.assertEqual(receipt["state"], "pending")
+            poll = dict(receipt=receipt["receipt"])
+            for _ in range(2):
+                self.assertIsNone(a.call("fl_parameter_status", poll)["after"])
+            self.fx["param"] = .0789947509765625
+            self.assertFalse(a.call("fl_parameter_status", poll)["confirmed"])
+            result = a.call("fl_parameter_status", poll)
+        self.assertTrue(result["confirmed"])
+        self.assertEqual(result["after"]["value"], self.fx["param"])
+        self.assertEqual(result["after"]["display"], "35Hz")
+        a.plugins.setParamValue.assert_called_once()
+        a.mix.reset_session()
+        with self.assertRaisesRegex(ValueError, "expired"):
+            a.call("fl_parameter_status", poll)
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            a.call("fl_set_parameter", dict(target, instance_id=reading["instance_id"]))
+        a.plugins.setParamValue.assert_called_once()
+
+    def test_instance_change_and_macro_guards(self):
+        a.plugins.getPluginName = lambda *args: "FLEX"
+        a.plugins.getName = lambda i, *args: ["808 Astronomic", "LED Analogia"][i]
+        a.plugins.getParamCount = lambda *args: 45
+        a.plugins.getParamName = lambda p, i, *args: ["Tone", "Filter"][i] if p == 10 else "Knob"
+        a.plugins.getParamValueString = lambda *args: "40%"
+        a.plugins.setParamValue = Mock()
+        info = a.call("fl_find_parameters", dict(index=1,slot=-1,query="fil",group="macro",unit="%"))
+        self.assertEqual([row["parameter_id"] for row in info["parameters"]], [10])
+        self.assertEqual(info["macros"][0]["name"], "Filter")
+        guarded = dict(index=1, slot=-1, plugin="FLEX", parameter_id=10,
+                       expected_preset="LED Analogia", expected_name="Filter", value=.3)
+        for override in [dict(index=0), dict(index=0,expected_preset="808 Astronomic"),
+                         dict(expected_name="Tone")]:
+            with self.assertRaises(ValueError):
+                a.call("fl_set_parameter", dict(guarded, **override))
+        a.plugins.setParamValue.assert_not_called()
+        a.call("fl_set_parameter", guarded)
+        driver.OnRefresh(4096)
+        self.assertEqual(a.call("fl_parameters", dict(index=1,slot=-1))["instance_id"],info["instance_id"])
+        driver.OnRefresh(16384)
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            a.call("fl_set_parameter", dict(guarded,instance_id=info["instance_id"]))
+        a.plugins.setParamValue.assert_called_once()
+
+    def test_compact_batch_guards_survive_the_midi_bridge(self):
+        a.plugins.setParamValue = Mock()
+        info = a.call("fl_parameters", dict(index=0, slot=2))
+        row = [0, 2, "Echo", info["instance_id"], None, info["parameters"][0]["name"], 0, .7]
+        result = self.message("fl_set_parameters", dict(dry_run=True, changes=[row]))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["data"]["changes"][0]["requested"], .7)
+        for invalid in (row[:-1], row+[1], row[:3]+["stale"]+row[4:],
+                        row[:4]+["different"]+row[5:], row[:5]+["wrong"]+row[6:]):
+            self.assertFalse(self.message("fl_set_parameters", dict(changes=[invalid]))["ok"])
+        a.plugins.setParamValue.assert_not_called()
+
+    def test_batch_preflight_and_midflight_failure(self):
+        a.plugins.getParamCount = lambda *args: 4
+        a.plugins.setParamValue = Mock(side_effect=[None, RuntimeError("rejected")])
+        args = dict(index=0, slot=2, plugin="Echo",
+                    changes=[dict(parameter_id=i, value=.2) for i in range(3)])
+        for last in [dict(parameter_id=2,value=.1), dict(parameter_id=3,value=1.5),
+                     dict(parameter_id=3,value=.2,expected_name="Wrong")]:
+            with self.assertRaisesRegex(ValueError, "before writing"):
+                a.call("fl_set_parameters", dict(args, changes=args["changes"]+[last]))
+        self.assertEqual(a.call("fl_set_parameters", dict(args,dry_run=True))["state"], "dry_run")
+        a.plugins.setParamValue.assert_not_called()
+        result = a.call("fl_set_parameters", args)
+        self.fx["param"] = .2
+        with patch.object(a.controls.time, "monotonic", side_effect=[1, 1.1]):
+            for _ in range(2):
+                report = a.call("fl_parameter_status", dict(receipt=result["receipt"]))
+        self.assertEqual(report["state"], "partial")
+        self.assertEqual([c["state"] for c in report["changes"]], ["confirmed","failed","skipped"])
+        self.assertEqual(a.plugins.setParamValue.call_count, 2)
+
+    def test_same_slot_replacement_and_stale_receipt(self):
+        loc = dict(index=0, slot=2)
+        a.mixer.getTrackPluginId = lambda *args: 123
+        old = a.call("fl_effects", dict(track=0))["effects"][0]
+        info = a.call("fl_parameters", loc)
+        self.assertEqual(old["instance_id"], info["instance_id"])
+        edit = dict(loc, parameter_id=0, plugin="Echo", value=.2, instance_id=info["instance_id"])
+        a.plugins.setParamValue = Mock()
+        issued = a.call("fl_set_parameter", edit)
+        a.mixer.getTrackPluginId = lambda *args: 456
+        receipt = a.call("fl_parameter_status", dict(receipt=issued["receipt"]))
+        self.assertEqual(receipt["state"], "stale")
+        self.assertIsNone(receipt["after"])
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            a.call("fl_set_parameter", edit)
+        a.plugins.getPluginName = lambda *args: "Other"
+        with self.assertRaisesRegex(ValueError, "Plugin changed"):
+            a.call("fl_set_parameter", edit)
+        a.plugins.setParamValue.assert_called_once()
+
+    def test_reordered_inserts_with_same_plugin_and_numeric_slot_id(self):
+        a.mixer.getTrackPluginId = lambda *args: 100
+        a.mixer.getTrackName = lambda i: "Cymbals"
+        loc = dict(index=0, slot=2)
+        info = a.call("fl_parameters", loc)
+        a.mixer.getTrackName = lambda i: "Percussion"
+        new = a.call("fl_parameters", loc)
+        self.assertNotEqual(info["instance_id"], new["instance_id"])
+        a.plugins.setParamValue = Mock()
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            a.call("fl_set_parameter", dict(loc, instance_id=info["instance_id"],
+                   plugin=info["plugin"], parameter_id=0, value=.3))
+        a.plugins.setParamValue.assert_not_called()
+        driver.OnRefresh(2)
+        self.assertNotEqual(new["instance_id"], a.call("fl_parameters", loc)["instance_id"])
+
+    def test_unstable_value_timeout_and_adjustment(self):
+        data = dict(index=0, slot=2, plugin="Echo", parameter_id=0, value=.3)
+        a.plugins.setParamValue = Mock()
+        with patch.object(a.controls.time, "monotonic", side_effect=[0, .03, .25, 4, 4.1, 7.25]):
+            first = a.call("fl_set_parameter", data)
+            self.fx["param"] = .3125
+            poll = dict(receipt=first["receipt"])
+            self.assertEqual(a.call("fl_parameter_status", poll)["state"], "pending")
+            result = a.call("fl_parameter_status", poll)
+            self.assertEqual(result["state"], "adjusted")
+            self.assertFalse(result["confirmed"])
+            self.assertEqual(result["after"]["value"], .3125)
+            poll = dict(receipt=a.call("fl_set_parameter", data)["receipt"])
+            a.call("fl_parameter_status", poll)
+            self.fx["param"] = .25
+            unresolved = a.call("fl_parameter_status", poll)
+            self.assertEqual(unresolved["state"], "unconfirmed")
+            self.assertIsNone(unresolved["after"])
+        self.assertEqual(a.plugins.setParamValue.call_count, 2)
+
+    def test_preset_ids_and_ambiguous_bank(self):
+        names = ["Bass", "Keys", "Bell"]
+        a.plugins.getPresetCount = lambda *args: len(names)
+        a.plugins.getName = lambda i, s, k, n, g: names[1] if n < 0 else names[n]
+        a.plugins.nextPreset = Mock()
+        a.plugins.prevPreset = Mock()
+        loc = dict(index=0, slot=-1)
+        info = a.call("fl_presets", dict(loc, query="be"))
+        self.assertEqual(info["presets"], [dict(preset=2, name="Bell", preset_id="2:Bell")])
+        args = dict(loc, plugin="Echo", instance_id=info["instance_id"], preset_id="2:Bell")
+        plan = a.call("fl_select_preset", args)
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual(plan["path"], ["Bell"])
+        self.assertEqual(a.call("fl_select_preset", dict(args, preset_id="0:Bass"))["direction"], "previous")
+        with self.assertRaisesRegex(ValueError, "not available"):
+            a.call("fl_select_preset", dict(args, preset_id="2:Not available"))
+        names[0] = names[1]
+        with self.assertRaisesRegex(ValueError, "uniquely"):
+            a.call("fl_select_preset", args)
+        a.plugins.nextPreset.assert_not_called()
+        a.plugins.prevPreset.assert_not_called()
+
+    def test_search_and_pitch_ranges(self):
+        a.plugins.getPluginName = lambda *args: "Sytrus"
+        a.plugins.getParamCount = lambda *args: 597
+        a.plugins.getParamName = lambda p, *args: "Main - Delay" if p in (0, 300, 596) else "Envelope"
+        a.plugins.getParamValueString = lambda *args: "125 ms"
+        args = dict(index=0, slot=-1, group="main", query="delay", unit="ms", limit=2)
+        first = a.call("fl_find_parameters", args)
+        self.assertEqual(first["pitch_range_semitones"], 48)
+        self.assertEqual([p["parameter_id"] for p in first["parameters"]], [0, 300])
+        self.assertEqual(first["next_start"], 596)
+        last = a.call("fl_find_parameters", dict(args, start=596))
+        self.assertIsNone(last["next_start"])
+        self.assertIsNone(last["parameters"][0]["step"])
+        self.assertIsNone(a.controls._unit("4 voices"))
+        a.channels.getChannelPitch = lambda *args: 2
+        a.plugins.getPluginName = lambda *args: "Unknown"
+        row = a.channel_info(0)
+        self.assertIsNone(row["pitch_range_semitones"])
+        self.assertEqual(row["pitch_knob_range_semitones"], 2)
+
+    def test_inclusive_timeline_at_144(self):
+        self.tempo = 144000
+        a.general.getRecPPQ = lambda: 96
+        a.general.getRecPPB = lambda: 384
+        a.midi.SONGLENGTH_MS, a.midi.SONGLENGTH_ABSTICKS = 0, 2
+        a.transport.getSongLength = lambda unit: 6911 if unit else 29996
+        a.arrangement = NS(getMarkerName=lambda i:"")
+        a.playlist = NS(getTrackName=lambda i:"",getTrackColor=lambda i:0,isTrackMuted=lambda i:False)
+        t = a.call("fl_timeline", {})
+        self.assertEqual((t["last_tick"],t["total_ticks"],t["last_tick_ms"],
+                          t["duration_ms_at_current_tempo"]),(6911,6912,29996,30000))
 
     def test_loaded_effect_and_instrument(self):
         self.assertEqual(self.call("fl_effects", track=0)["effects"][0]["slot"], 2)

@@ -55,7 +55,8 @@ priv fn read_score(path: str) -> std.json.Value needs { ProjectIO } fails { Song
 }
 
 priv fn file_tool(name: str) -> bool {
-    name == "fl_library" || name == "fl_project" || name == "fl_preview_arrangement" || name == "fl_write_arrangement" ||
+    if name == "fl_dependencies" { return true }
+    name == "fl_new_project" || name == "fl_library" || name == "fl_project" || name == "fl_preview_arrangement" || name == "fl_write_arrangement" ||
     name == "fl_edit_guide" || name == "fl_preview_edit" || name == "fl_write_edit" || name == "fl_saved_mixer" || name == "fl_automation"
 }
 

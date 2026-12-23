@@ -57,5 +57,5 @@ priv fn open_in_studio(args: std.json.Value, offline: bool) -> str needs { Proje
     let rc = ProjectIO.launch(path,b)
     require_song(rc != -1,"The saved file changed during the open request")?
     require_song(rc == 0,"Launch Services could not open this file in FL Studio 2026")?
-    "{\"requested\":${quote(path)},\"source_sha256\":${quote(digest)},\"previous_session\":${quote(session)},\"verify\":\"Opening is asynchronous. Check fl_status for a new session, then inspect the channels and arrangement before editing.\"}"
+    wait_for_project(FileRequest { path,session,before:digest,mode:"open" })
 }

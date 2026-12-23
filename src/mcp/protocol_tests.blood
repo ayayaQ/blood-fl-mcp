@@ -73,6 +73,20 @@ test "out of range, empty edits, duplicates and unknown arguments fail closed" {
     assert bad_args("fl_set_parameter", r#"{"index":0,"slot":0,"plugin":"EQ","parameter_id":2,"value":-0.1}"#)
 }
 
+test "batch planning preserves defaults, overrides and optional guards" {
+    let name = "fl_set_parameters"
+    let args = r#"{"index":0,"slot":2,"plugin":"Echo","instance_id":"old","dry_run":true,"changes":[{"parameter_id":0,"value":0.7},{"index":1,"slot":-1,"plugin":"FLEX","instance_id":"new","expected_preset":"Pad","expected_name":"Tone","parameter_id":10,"value":0}]}"#
+    let line = fixture("tools/call", "{\"name\":${quote(name)},\"arguments\":$args}")
+    let .Call { args: wire,.. } = handle(line, inventory()) else { assert false; return }
+    assert wire == r#"{"dry_run":true,"changes":[[0,2,"Echo","old",null,null,0,0.7],[1,-1,"FLEX","new","Pad","Tone",10,0]]}"#
+    for rows in ["[]",r#"[{"parameter_id":1,"value":3}]"#,r#"[{"parameter_id":1,"value":0,"unknown":1}]"#,
+                 r#"[{"parameter_id":1,"value":0},{"index":0,"parameter_id":1,"value":1}]"#,
+                 r#"[{"parameter_id":1,"value":1,"instance_id":null}]"#] {
+        assert bad_args(name,"{\"index\":0,\"slot\":2,\"plugin\":\"Echo\",\"changes\":$rows}")
+    }
+    assert bad_args(name,r#"{"changes":[{"parameter_id":0,"value":0}]}"#)
+}
+
 test "response text cannot inject extra JSON-RPC messages" {
     let input = r#"{"ok":true,"data":{"name":"sample\n\"quoted\" 🎹"}}"#
     let result = decode_reply("42", input, false)

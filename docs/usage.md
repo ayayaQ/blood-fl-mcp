@@ -11,7 +11,7 @@ Use absolute paths for all saved files. Live commands target the current FL Stud
 | `fl_project` | Pass an absolute `source` path. Inspect file channel IDs, patterns, track names, markers and clips in the selected arrangement. Add `pattern` for its notes. Zero-based `start` and `limit` apply to both clips and notes. The default page holds 64 entries, up to 256. |
 | `fl_preview_arrangement` | Supply `source` and either an inline score or `score_file`. Returns the expanded clip layout, duration, section markers and a `preview_id`. Writes nothing. Use `start` and `limit` to page through clips. The default is 128, up to 256. |
 | `fl_write_arrangement` | Resubmit the source and score with the returned `preview_id` and an unused absolute `destination` ending in `.flp`. Omit paging options. The server verifies the result, writes a separate FLP and reads it back. |
-| `fl_timeline` | After opening the new FLP in FL Studio, check live mode, PPQ, duration, marker names and Playlist tracks. Track `start` defaults to 1 and `limit` to 8, up to 16. |
+| `fl_timeline` | Check live mode, PPQ, marker names and Playlist tracks. `last_tick` is the inclusive endpoint. `total_ticks` includes that last tick. `duration_ms_at_current_tempo` assumes constant tempo. `ticks` and `duration_ms` preserve the raw FL values. Track `start` defaults to 1 and `limit` to 8, up to 16. |
 
 The new FLP opens in Song mode with a new arrangement selected. Earlier arrangements, patterns, channels, plugin state and mixer settings carry over. An optional `tempo_bpm` changes the starting tempo for the whole copy. The original file stays unchanged. If the source bytes or rendered result change, preview again. The writer refuses existing files and links at the destination.
 
@@ -133,9 +133,13 @@ Patterns start at **1**. Live channels, mixer tracks, effect slots, parameters a
 | `fl_mixer` | Read mixer faders, pan, mute, stereo separation and instantaneous stereo peaks. A peak of 1 represents 0 dBFS. |
 | `fl_set_mixer` | Change `name`, `volume`, `pan`, `separation` or `muted`. Use `volume_db` or `solo` separately. See [routing and snapshots](production.md#mix-and-route). |
 | `fl_effects` | List loaded effects on `track` with their slot, name, enabled state and mix. |
-| `fl_set_effect` | Supply `track`, `slot` and the exact `plugin` name to change `enabled` or `mix`. |
-| `fl_parameters` | Read parameter IDs, normalized values and display strings. For instruments use `index` = channel and `slot` = -1. For effects use `index` = track and the actual `slot`. |
-| `fl_set_parameter` | Use the same location plus `plugin`, `parameter_id` and normalized `value`. Inspect the returned value since a plugin can quantize it. |
+| `fl_set_effect` | Supply `track`, `slot` and `plugin`. Include the `instance_id` from `fl_effects` to guard against a replacement. Change `enabled` or `mix`. |
+| `fl_parameters` | Read `instance_id`, preset, FLEX macro names, parameter IDs, normalized values and display strings. For instruments use `index` = channel and `slot` = -1. For effects use `index` = track and the actual `slot`. |
+| `fl_find_parameters` | Search the same location by `query`, `group` and display `unit`. Follow `next_start` for more results. |
+| `fl_set_parameter` | Supply the location, `plugin`, `parameter_id` and normalized `value`. Pass `instance_id` and `expected_name`. Check `state` and `after`. |
+| `fl_set_parameters` | Validate 1–64 changes with `dry_run: true`. Inspect each result after applying. See [guarded changes](sound-design.md#change-multiple-controls). |
+| `fl_parameter_status` | Poll a pending `receipt` without resending a write. |
+| `fl_presets`, `fl_select_preset` | Find presets in the exposed bank and preview a selection by ID. [Check the target](sound-design.md#select-a-preset) before allowing a replacement. |
 
 Volume, wet mix and plugin values use 0–1. Fader position 1 means maximum level. Unity gain is typically lower. Pan runs from -1 (left) to 1 (right). Stereo separation runs from -1 to 1 with 0 neutral. Meter values show instantaneous peaks.
 
@@ -161,5 +165,5 @@ Use `x` to turn a step on, `.` to clear it and `-` to leave it alone. Both strin
 - Keep a client connected during setup. Running `"$HOME/.local/bin/blood-fl-mcp"` with no arguments in a terminal also keeps the virtual ports present until you end it with Control-C. Blank output is normal while it waits for MCP input.
 - In FL Studio, enable **Options → Enable MIDI remote control** and **Enable MIDI output**. The second option is global. Keep master sync off for this connection.
 - In **Options → MIDI settings**, use **Refresh device list**. Enable the **Blood FL MCP** input, select **Blood FL MCP** as the controller type, and match its port number on the **Blood FL MCP** output. Choose a port number that no other device uses.
-- Under **View → Script output**, look for the Blood FL MCP tab and `Paired MIDI output: True`. After updating the three controller files, reload the script or reconnect the ports. Close modal dialogs and wait for project loading to finish.
+- Under **View → Script output**, look for the Blood FL MCP tab and `Paired MIDI output: True`. After updating the four controller files, reload the script or reconnect the ports. Close modal dialogs and wait for project loading to finish.
 - In another terminal, run `"$HOME/.local/bin/blood-fl-mcp" --status`. If the tools are available but an effect is missing, check the track and zero-based slot with `fl_effects`. Instrument and effect parameters vary by plugin.

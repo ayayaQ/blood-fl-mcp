@@ -1,6 +1,6 @@
 # name=Blood FL MCP
 # supportedDevices=Blood FL MCP
-# version=1.1
+# version=1.3
 """Local FL Studio controller. Only accepts the Blood FL MCP SysEx format."""
 import json
 import time
@@ -25,8 +25,14 @@ def _reset():
 def OnInit():
     global _loading
     _loading = False
+    actions.mix.reset_session()
+    actions.controls.invalidate()
     _reset()
-    print("Blood FL MCP ready. Paired MIDI output:", bool(device.isAssigned()))
+    print("Blood FL MCP 0.5.0 ready. Paired MIDI output:", bool(device.isAssigned()))
+
+
+def OnRefresh(flags):
+    actions.controls.invalidate(flags)
 
 
 def OnProjectLoad(status):
@@ -83,7 +89,7 @@ def OnSysEx(event):
         return
     _pending += packet[19:-1]
     _next += 1
-    if len(_pending) > 8192 or _next > 43:
+    if len(_pending) > 32768 or _next > 171:
         _reset()
         return
     if packet[18:19] == b".":

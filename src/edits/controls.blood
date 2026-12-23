@@ -1,0 +1,204 @@
+namespace fl_mcp
+
+priv struct Sound {
+    plugin: str = ""
+    pack: str = ""
+    preset: str = ""
+    state: u64 = 0
+}
+
+priv fn fixed_name(b: [u8]) -> str {
+    for i in 0..b.len() {
+        if b[i] == 0 { return std.text.from_utf8_slice(b[0..i]) ?? "" }
+    }
+    ""
+}
+
+priv fn same_plugin(left: str,right: str) -> bool {
+    if left.len() != right.len() { return false }
+    let a = std.bytes.of_str(left)
+    let b = std.bytes.of_str(right)
+    for j in 0..left.len() {
+        let x = a.view_of()[j]
+        let y = b.view_of()[j]
+        if (if x >= 65 && x <= 90 { x+32 } else { x }) !=
+            (if y >= 65 && y <= 90 { y+32 } else { y }) { return false }
+    }
+    true
+}
+
+priv fn flex_names(data: [u8]) -> Sound {
+    let info = Sound { plugin:"FLEX" }
+    if data.len() == 2707 && dword(data,0) == 1 && dword(data,4) == 1 && dword(data,8) == 2066 {
+        info.pack = fixed_name(data[16..1041])
+        info.preset = fixed_name(data[1041..2066])
+    }
+    info
+}
+
+// FLEX stores its pack and patch names but not the macro labels. Only
+// recognize maps independently checked against the loaded native preset.
+priv fn flex_macros(info: Sound) -> Vec<str> {
+    if info.pack == "Core 808s" && info.preset == "808 Astronomic" {
+        return ["Tone","Drive","Lo-Fi","Wobble","Chorus","Phaser","Echo","Space"]
+    }
+    if info.pack == "Core Synths" && info.preset == "LED Analogia" {
+        return ["Filter","Tape","Detune","TuneX1","TuneX2","Phaser","Chorus","Space"]
+    }
+    []
+}
+
+priv fn flex_summary(data: [u8]) -> str {
+    let info = flex_names(data)
+    if info.preset.is_empty() { return ",\"preset\":null,\"macros\":null" }
+    let rows: Vec<str> = []
+    let macros = flex_macros(info)
+    for i in 0..macros.len() {
+        rows.push("{\"parameter_id\":${10+i},\"name\":${quote(macros[i])}}")
+    }
+    let labels = if rows.is_empty() { "null" } else { list_json(rows) }
+    ",\"pack\":${quote(info.pack)},\"preset\":${quote(info.preset)},\"macros\":$labels"
+}
+
+priv fn sound_id(b: [u8],p: Project,location: u64) -> Sound fails { SongError } {
+    let group = location/65536
+    let state: u64 = 0
+    let plugin = ""
+    let active = false
+    let insert: u64 = 0
+    let fx = group >= 0x7000 && group < 0xb000
+    require_song(fx || group < 4096,"Not an instrument or mixer target")?
+    let begin = if fx { p.active_end } else { 0 }
+    let end = if fx { p.events.len() } else { p.first_arr }
+    for i in begin..end {
+        let e = p.events[i]
+        if e.code == 64 && !fx {
+            if active { break }
+            active = word(b,e.data) == group
+        }
+        if e.code == 236 && fx {
+            if active { fail .Invalid("Missing target effect slot") }
+            insert += 1
+            active = insert == (group-0x7000)/64+1
+        }
+        if !active { continue }
+        if e.code == 98 && fx {
+            if word(b,e.data) == group%64 { break }
+            plugin = ""
+            state = 0
+        }
+        if e.code == 201 { plugin = event_text(b,e) }
+        if e.code == 213 {
+            require_song(state == 0,"Ambiguous plugin state")?
+            state = i
+        }
+    }
+    require_song(active,"Missing target channel or mixer effect")?
+    if same_plugin(plugin,"FLEX") && state > 0 {
+        let e = p.events[state]
+        let info = flex_names(b[e.data..e.end])
+        info.state = state
+        return info
+    }
+    Sound { plugin, state }
+}
+
+priv fn parameter_name(info: Sound,idx: u64) -> str {
+    if same_plugin(info.plugin,"FLEX") && idx >= 10 && idx < 18 {
+        return flex_macros(info).get_cloned(idx-10) ?? ""
+    }
+    if same_plugin(info.plugin,"Fruity Parametric EQ 2") && idx < 36 {
+        if idx == 35 { return "Main level" }
+        let groups = ["level","freq","width","type","order"]
+        return "Band ${idx%7+1} ${groups[idx/7]}"
+    }
+    if same_plugin(info.plugin,"Sytrus") && idx < 20 {
+        let main = ["Master level","Master LFO level","Master pitch","Volume attack","Volume decay","Volume sustain","Volume release",
+            "Filter attack","Filter decay","Filter sustain","Filter release","Unison order","Unison panning","Unison volume","Unison pitch",
+            "Unison sub level","Unison phase","Unison envelope variation","Modulation X","Modulation Y"]
+        return "Main - ${main[idx]}"
+    }
+    ""
+}
+
+// Supply an instance explicitly when the file has a preset name but no
+// embedded labels. Read its mapping afresh on preview, audition and write.
+priv fn live_mapping(op: std.json.Value,offline: bool) -> std.json.Value needs { Mac,std.sys.Clock } fails { SongError } {
+    if !has_arg(op,"live_index") && !has_arg(op,"instance_id") { return .Null }
+    let k = as_text(op,"op")
+    require_song(!offline && (k == "automation" || k == "curve" || k == "parameter") &&
+        has_arg(op,"live_index") && !as_text(op,"instance_id").is_empty() &&
+        !as_text(op,"expected_preset").is_empty() && !as_text(op,"expected_name").is_empty(),
+        "Live FLEX verification requires MIDI, live_index, instance_id, expected_preset and expected_name")?
+    let index = edit_int(op,"live_index",4095)?
+    let request = "{\"index\":$index,\"slot\":-1,\"start\":10,\"limit\":8}"
+    let info = payload(exchange("1","fl_parameters",request,false))
+    require_song(same_plugin(as_text(info,"plugin"),"FLEX") && as_text(info,"instance_id") == as_text(op,"instance_id")
+        && as_text(info,"preset") == as_text(op,"expected_preset"),"Live FLEX target changed or unavailable. Read fl_parameters again")?
+    info
+}
+
+priv fn check_control(info: Sound,idx: u64,op: std.json.Value,live: std.json.Value) -> str fails { SongError } {
+    let name = parameter_name(info,idx)
+    if live.is_object() {
+        require_song(info.plugin == "FLEX" && idx >= 10 && idx < 18 && info.preset == as_text(live,"preset"),
+            "Saved FLEX preset and live mapping do not match")?
+        let row = field(live,"parameters").at(idx-10) ?? .Null
+        let label = as_text(row,"name")
+        require_song(unsigned(row,"parameter_id") == idx && !label.is_empty() && (name.is_empty() || name == label),
+            "FLEX control mapping is missing or disagrees with the saved control")?
+        name = label
+    }
+    if has_arg(op,"plugin") {
+        require_song(!info.plugin.is_empty() && same_plugin(info.plugin,as_text(op,"plugin")),
+            "Plugin mismatch. Saved plugin is ${info.plugin}")?
+    }
+    if same_plugin(info.plugin,"FLEX") && idx >= 10 && idx < 18 {
+        require_song(has_arg(op,"expected_preset") && has_arg(op,"expected_name"),
+            "FLEX macros need expected_preset and expected_name. Inspect fl_project first")?
+    }
+    if has_arg(op,"expected_preset") {
+        require_song(!info.preset.is_empty() && info.preset == as_text(op,"expected_preset"),
+            "Preset changed or unavailable. Saved preset is ${info.preset}")?
+    }
+    if has_arg(op,"expected_name") {
+        require_song(!name.is_empty(),"Unknown saved control name. For FLEX use live_index and instance_id from fl_parameters to verify the active macro")?
+        require_song(name == as_text(op,"expected_name"),"Parameter $idx is $name on ${info.preset}")?
+    }
+    name
+}
+
+priv fn static_parameter(b: [u8],p: Project,op: std.json.Value,live: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
+    shape(op,["op","target","channel","insert","slot","parameter","value","plugin","expected_preset","expected_name","live_index","instance_id"])?
+    let target = as_text(op,"target")
+    require_song((target == "instrument_parameter" || target == "effect_parameter") && has_arg(op,"plugin"),
+        "A static parameter needs plugin and target instrument_parameter or effect_parameter")?
+    let location = automation_address(b,p,op)?
+    let idx = edit_int(op,"parameter",32767)?
+    let value = edit_real(op,"value",0.0,1.0)?
+    let info = sound_id(b,p,location)?
+    let name = check_control(info,idx,op,live)?
+    let kind: i32 = if same_plugin(info.plugin,"Fruity Parametric EQ 2") && target == "effect_parameter" { 1 }
+        else if info.plugin == "FLEX" && target == "instrument_parameter" { 2 }
+        else if same_plugin(info.plugin,"Sytrus") && target == "instrument_parameter" { 3 } else { 0 }
+    require_song(kind > 0 && info.state > 0 && !name.is_empty(),
+        "Unsupported static control. See fl_edit_guide or use fl_set_parameter")?
+    let e = p.events[info.state]
+    let size: u64 = if kind == 3 { 1052672 } else { 4096 }
+    let data = std.bytes.Bytes.zeroed(size)
+    let n = ProjectIO.patch(kind,idx.to_i32(),value,b[e.data..e.end],mut data.slice_mut(0,size))
+    require_song(n > 16 && n.to_u64() <= size,"Unrecognized plugin state or unsupported parameter. No patch written")?
+    let before = ProjectIO.real(std.bytes.load_u64_le(data,0))
+    let after = ProjectIO.real(std.bytes.load_u64_le(data,8))
+    let record = std.bytes.Bytes.new()
+    emit_data(mut record,213,data.view_of()[16..n.to_u64()])
+    let linked = false
+    for i in 0..p.first_arr {
+        let link = p.events[i]
+        if (link.code == 226 || link.code == 227) && link.end-link.data >= 12 &&
+            dword(b,link.data+8) == location { linked = true }
+    }
+    log.push(",\"link\":${control_summary(location)},\"plugin\":${quote(info.plugin)},\"name\":${quote(name)},\"before\":$before,\"requested\":$value,\"after\":$after,\"linked\":$linked")
+    if linked { log.push(",\"warning\":\"An existing controller link can override this initial value during playback.\"") }
+    splice(b,e.start,e.end,record,p.channels.len())?
+}

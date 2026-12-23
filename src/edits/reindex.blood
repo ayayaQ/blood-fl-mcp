@@ -1,0 +1,55 @@
+namespace fl_mcp
+
+// FL fills gaps in rack IDs with new Samplers on load. Compact just once,
+// after the batch has finished using the original file IDs. Use an explicit
+// mapping for each native reference. Do not scan arbitrary plugin bytes.
+priv fn renumber(mut b: std.bytes.Bytes, at: u64, ids: Map<u64,u64>, required: bool) fails { SongError } {
+    let old = word(b.view_of(),at)
+    if ids.lookup(old) is .Some(id) { b.put_u16_le(at,id.to_u16()) }
+    else {
+        // A control can have a global or mixer group instead of a channel.
+        // A missing rack ID must never silently acquire a new owner.
+        require_song(!required && old >= 4095,"Dangling channel reference. Cannot safely compact this rack")?
+    }
+}
+
+priv fn compact_rack(mut b: std.bytes.Bytes,p: Project) -> str fails { SongError } {
+    let ids: Map<u64,u64> = Map.new()
+    let rows: Vec<str> = []
+    for i in 0..p.channels.len() {
+        let old = p.channels[i]
+        require_song(old < 4095,"Cannot distinguish high channel IDs from global controller groups")?
+        ids.insert(old,i)
+        rows.push("[$old,$i]")
+    }
+    for e in p.events {
+        let k = e.code
+        let len = e.end-e.data
+        if k == 100 { break }
+        if k == 64 || k == 94 { renumber(mut b,e.data,ids,true)? }
+        if k == 160 {
+            require_song(dword(b.view_of(),e.data) < 4095,"Unsupported pattern loop reference")?
+            renumber(mut b,e.data,ids,true)?
+        }
+        if k == 224 {
+            for n in 0..len/24 { renumber(mut b,e.data+n*24+6,ids,true)? }
+        }
+        if k == 223 || k == 216 {
+            require_song(len%12 == 0,"Invalid initialized or pattern controls")?
+            for n in 0..len/12 { renumber(mut b,e.data+n*12+6,ids,false)? }
+        }
+        if k == 226 || k == 227 {
+            require_song(len == 20,"Unsupported controller link layout")?
+            if k == 227 { renumber(mut b,e.data+2,ids,true)? }
+            renumber(mut b,e.data+10,ids,false)?
+        }
+        if k == 233 {
+            require_song(len%88 == 0,"Unsupported playlist items")?
+            for n in 0..len/88 {
+                let at = e.data+n*88
+                if word(b.view_of(),at+6) <= word(b.view_of(),at+4) { renumber(mut b,at+6,ids,true)? }
+            }
+        }
+    }
+    ",\"channel_map\":${list_json(rows)}"
+}

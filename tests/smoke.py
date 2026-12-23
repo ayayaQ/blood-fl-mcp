@@ -70,11 +70,14 @@ def main():
         proc.stdin.write(encode(dict(jsonrpc="2.0", method="notifications/initialized")))
         assert rpc("ping", {}) == {}
         tools = rpc("tools/list", {})["tools"]
-        assert len({t["name"] for t in tools}) == len(tools) >= 48
+        assert len({t["name"] for t in tools}) == len(tools) >= 54
+        assert {"fl_new_project", "fl_dependencies", "fl_find_parameters", "fl_select_preset",
+                "fl_parameter_status", "fl_set_parameters"} <= {t["name"] for t in tools}
         assert {"fl_preview_edit","fl_write_edit","fl_audition_edit","fl_library","fl_render_stem",
                 "fl_meter_audio","fl_compare_audio","fl_check_masking","fl_saved_mixer","fl_automation",
                 "fl_checkpoint","fl_open_project","fl_restore_checkpoint"} <= {t["name"] for t in tools}
-        assert {"mix","route","sidechain","clone","automation","duck","notes","clip","humanize"} <= {
+        assert {"mix","route","sidechain","clone","automation","duck","notes","clip","humanize",
+                "parameter","remove_channel","remove_arrangement"} <= {
             op["op"] for op in tool("fl_edit_guide")["operations"]}
         assert {"fl_mixer","fl_routes","fl_set_route","fl_compare_mix","fl_recall_mix","fl_mix_snapshot","fl_presets","fl_save_project"} <= {t["name"] for t in tools}
         assert all(t["inputSchema"]["additionalProperties"] is False for t in tools)
@@ -84,8 +87,10 @@ def main():
         if options.live:
             state = tool("fl_status")
             assert state["connected"]
+            assert state["controller_version"] == hello["serverInfo"]["version"]
             timeline = tool("fl_timeline", {"limit": 4})
             assert timeline["mode"] == state["mode"] and timeline["ppq"] > 0
+            assert timeline["total_ticks"] == (timeline["last_tick"] or -1) + 1
             assert [t["track"] for t in timeline["tracks"]] == [1, 2, 3, 4]
             tool("fl_patterns")
             rack = tool("fl_channels")
@@ -101,7 +106,10 @@ def main():
                 assert tool("fl_routes", {"track": 1})["track"] == 1
             effects = tool("fl_effects", {"track": 0})["effects"]
             if effects:
-                tool("fl_parameters", {"index": 0, "slot": effects[0]["slot"]})
+                location = {"index": 0, "slot": effects[0]["slot"]}
+                page = tool("fl_parameters", location)
+                search = tool("fl_find_parameters", dict(location, limit=1))
+                assert effects[0]["instance_id"] == page["instance_id"] == search["instance_id"]
             print("Live reads passed at", state["tempo_bpm"], "BPM")
         else:
             proc.stdin.write(b"[\n\xff\n")

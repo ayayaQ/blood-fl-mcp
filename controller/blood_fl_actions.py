@@ -9,6 +9,7 @@ import playlist
 import plugins
 import transport
 import blood_mix as mix
+import blood_controls as controls
 
 
 def check(ok, msg):
@@ -65,9 +66,11 @@ def tempo():
 def status():
     current = patterns.patternNumber()
     return {
-        "connected": True, "api_version": general.getVersion(), "session_id": mix.session_id,
+        "connected": True, "controller_version": "0.5.0", "api_version": general.getVersion(), "session_id": mix.session_id,
         "changed": general.getChangedFlag() if hasattr(general, "getChangedFlag") else None,
         "title": general.getProjectTitle(), "tempo_bpm": tempo(),
+        "ppq": general.getRecPPQ() if hasattr(general, "getRecPPQ") else None,
+        "identity_epoch": controls.identity_epoch,
         "playing": bool(transport.isPlaying()), "recording": bool(transport.isRecording()),
         "mode": "song" if transport.getLoopMode() else "pattern",
         "position": transport.getSongPos(), "pattern": current,
@@ -85,8 +88,11 @@ def timeline(start=1, limit=8):
     ppq = general.getRecPPQ()
     per_bar = general.getRecPPB()
     ticks = transport.getSongLength(midi.SONGLENGTH_ABSTICKS)
-    # FL 26.2 reports the final inclusive tick (e.g. 3071 for 8 bars at 96 PPQ).
-    extent = ticks + 1 if per_bar and ticks > 0 and (ticks + 1) % per_bar == 0 else ticks
+    # FL 26.2 reports the inclusive endpoint. Preserve both original API readings.
+    raw_ms = transport.getSongLength(midi.SONGLENGTH_MS)
+    extent = ticks + 1 if ticks > 0 else 0
+    bpm = tempo()
+    estimate = round(extent * 60000 / (bpm * ppq), 3) if bpm and ppq else None
     markers = []
     for i in range(256):
         name = arrangement.getMarkerName(i)
@@ -97,7 +103,10 @@ def timeline(start=1, limit=8):
         "mode": "song" if transport.getLoopMode() else "pattern",
         "ppq": ppq, "ticks_per_bar": per_bar, "ticks": ticks,
         "bars_at_current_meter": extent / per_bar if per_bar else None,
-        "duration_ms": transport.getSongLength(midi.SONGLENGTH_MS),
+        "last_tick": ticks if extent else None, "total_ticks": extent,
+        "duration_ms": raw_ms, "last_tick_ms": raw_ms,
+        "duration_ms_at_current_tempo": estimate,
+        "duration_basis": "FL reports the last tick. Check rendered frames for tempo automation and tails.",
         "markers": markers, "tracks": [
             {"track": i, "name": playlist.getTrackName(i), "color": playlist.getTrackColor(i),
              "muted": bool(playlist.isTrackMuted(i))}
@@ -161,7 +170,18 @@ def grid(index, start, length):
 
 
 def channel_info(i):
-    return {"channel": i, "name": channels.getChannelName(i, True),
+    pitch = None
+    try:
+        pitch = channels.getChannelPitch(i, 2, True)
+    except (AttributeError, ValueError, TypeError, RuntimeError):
+        pass
+    try:
+        plugin = plugins.getPluginName(i, -1, 0, True) if plugins.isValid(i, -1, True) else None
+    except (AttributeError, RuntimeError, ValueError, TypeError):
+        plugin = None
+    return {"channel": i, "name": channels.getChannelName(i, True), "plugin": plugin,
+            "pitch_range_semitones": controls.pitch_range(plugin),
+            "pitch_knob_range_semitones": pitch if pitch and pitch > 0 else None,
             "volume": channels.getChannelVolume(i, 0, True),
             "pan": channels.getChannelPan(i, True),
             "muted": bool(channels.isChannelMuted(i, True)),
@@ -325,7 +345,9 @@ def change_track(track, **values):
 
 
 def effect(i, slot):
-    return {"slot": slot, "plugin": plugins.getPluginName(i, slot),
+    info = controls.identity(i, slot)
+    return {"slot": slot, "plugin": info["plugin"], "instance_id": info["instance_id"],
+            "session_id": info["session_id"], "preset": info["preset"],
             "mix": mixer.getPluginMixLevel(i, slot),
             "enabled": bool(mixer.getPluginMuteState(i, slot))}
 
@@ -336,19 +358,9 @@ def effects(track):
                                     if plugins.isValid(i, s)]}
 
 
-def plugin_info(index, slot):
-    integer(slot, -1, 255, "slot")
-    if slot == -1:
-        channel_id(index)
-    else:
-        integer(slot, 0, slot_count(track_id(index)) - 1, "slot")
-    check(plugins.isValid(index, slot, True), "No loaded plugin at this location")
-    return plugins.getPluginName(index, slot, 0, True)
-
-
-def change_effect(track, slot, plugin, **values):
+def change_effect(track, slot, plugin, instance_id=None, **values):
     integer(slot, 0, 255, "slot")
-    check(plugin_info(track, slot) == plugin, "Plugin changed. Read fl_effects again")
+    controls.check_plugin(track, slot, plugin, instance_id)
     check(values and set(values) <= {"enabled", "mix"}, "Supply enabled or mix")
     if "mix" in values:
         number(values["mix"], 0, 1, "mix")
@@ -360,55 +372,6 @@ def change_effect(track, slot, plugin, **values):
     if "enabled" in values:
         mixer.setPluginMuteState(track, slot, int(values["enabled"]))
     return {"before": before, "after": effect(track, slot)}
-
-
-def parameter(i, slot, p):
-    return {"parameter_id": p, "name": plugins.getParamName(p, i, slot, True),
-            "value": plugins.getParamValue(p, i, slot, True),
-            "display": plugins.getParamValueString(p, i, slot, True)}
-
-
-def parameters(index, slot, start=0, limit=8):
-    name = plugin_info(index, slot)
-    count = plugins.getParamCount(index, slot, True)
-    return {"index": index, "slot": slot, "plugin": name, "total": count,
-            "parameters": [parameter(index, slot, p) for p in page(count, start, limit)]}
-
-
-def set_parameter(index, slot, plugin, parameter_id, value):
-    check(plugin_info(index, slot) == plugin, "Plugin changed. Read fl_parameters again")
-    p = integer(parameter_id, 0, plugins.getParamCount(index, slot, True) - 1, "parameter_id")
-    target = number(value, 0, 1, "value")
-    before = parameter(index, slot, p)
-    plugins.setParamValue(target, p, index, slot, midi.PIM_None, True)
-    return {"plugin": plugin, "before": before, "after": parameter(index, slot, p)}
-
-
-def presets(index, slot=-1, start=0, limit=8):
-    plugin = plugin_info(index, slot)
-    count = max(0, plugins.getPresetCount(index, slot, True))
-    flag = getattr(midi, "FPN_Preset", 6)
-    def title(n):
-        try:
-            return plugins.getName(index,slot,flag,n,True)
-        except Exception:
-            return ""
-    return {"plugin":plugin, "index":index, "slot":slot, "session_id":mix.session_id,
-            "current":title(getattr(midi,"GPN_GetCurrentPreset",-1)),
-            "total":count, "presets":[{"preset":n,"name":title(n)} for n in page(count,start,limit)]}
-
-
-def change_preset(index, slot, plugin, direction):
-    mix.stopped()
-    check(plugin_info(index,slot)==plugin, "Plugin changed. Inspect fl_presets")
-    check(direction in ("next","previous"), "Use next or previous")
-    before = presets(index,slot)
-    func = plugins.nextPreset if direction == "next" else plugins.prevPreset
-    func(index,slot,True)
-    # FL loads presets asynchronously, after this MIDI callback returns.
-    # The server polls only fl_presets and never retransmits the change.
-    return {"plugin":plugin, "before":before["current"], "session_id":mix.session_id,
-            "requested":direction}
 
 
 def save_project(expected_session, mode):
@@ -423,14 +386,16 @@ def save_project(expected_session, mode):
 
 
 READ = {"fl_status": status, "fl_timeline": timeline, "fl_steps": read_steps, "fl_patterns": pattern_list, "fl_channels": channel_list,
-        "fl_routes":mix.routes, "fl_mix_snapshots":mix.snapshots, "fl_compare_mix":mix.compare_mix, "fl_presets":presets,
-        "fl_mixer": mixer_list, "fl_effects": effects, "fl_parameters": parameters}
+        "fl_routes":mix.routes, "fl_mix_snapshots":mix.snapshots, "fl_compare_mix":mix.compare_mix, "fl_presets":controls.presets,
+        "fl_find_parameters":controls.find_parameters, "fl_parameter_status":controls.parameter_status,
+        "fl_mixer": mixer_list, "fl_effects": effects, "fl_parameters": controls.parameters}
 WRITE = {"fl_transport": playback, "fl_set_tempo": change_tempo,
          "fl_set_route":mix.set_route, "fl_mix_snapshot":mix.snapshot, "fl_recall_mix":mix.recall_mix,
-         "fl_change_preset":change_preset, "fl_save_project":save_project,
+         "fl_change_preset":controls.change_preset, "fl_select_preset":controls.select_preset,
+         "fl_set_parameters":controls.set_parameters, "fl_save_project":save_project,
          "fl_select_pattern": choose_pattern, "fl_rename_pattern": rename_pattern,
          "fl_set_steps": write_steps, "fl_set_step": change_step, "fl_set_channel": change_channel,
-         "fl_set_mixer": change_track, "fl_set_effect": change_effect, "fl_set_parameter": set_parameter}
+         "fl_set_mixer": change_track, "fl_set_effect": change_effect, "fl_set_parameter": controls.set_parameter}
 
 
 def call(name, args):

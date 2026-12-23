@@ -38,6 +38,16 @@ static int open_source(const uint8_t *s, size_t n, int *len) {
     return fd;
 }
 
+// -1 means invalid or inaccessible, 0 means absent, 1 means a regular FLP.
+// Used before a *request* to FL. The controller always owns the save path.
+int32_t fl_file_state(const uint8_t *s, size_t n) {
+    char path[PATH_MAX];
+    struct stat st;
+    if (!local_path(path,s,n,".flp")) return -1;
+    if (lstat(path,&st)) return errno == ENOENT ? 0 : -1;
+    return S_ISREG(st.st_mode) ? 1 : -1;
+}
+
 int32_t fl_project_size(const uint8_t *s, size_t n) {
     int len;
     int fd=open_source(s,n,&len);

@@ -35,7 +35,7 @@ class ControllerInstallation(unittest.TestCase):
         self.install()
         self.assertEqual((dest / 'keep.txt').read_text(), 'local file')
         sources = list((ROOT / 'controller').glob('*.py'))
-        self.assertEqual(len(sources), 3)
+        self.assertEqual(len(sources), 4)
         for src in sources:
             self.assertEqual((dest / src.name).read_bytes(), src.read_bytes())
 

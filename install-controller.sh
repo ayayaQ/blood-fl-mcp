@@ -10,7 +10,7 @@ if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest/.blood-fl-mcp" ]; }; then
 fi
 mkdir -p "$dest"
 touch "$dest/.blood-fl-mcp"
-for f in blood_mix.py blood_fl_actions.py device_BloodFL.py; do
+for f in blood_mix.py blood_controls.py blood_fl_actions.py device_BloodFL.py; do
     install -m 644 "controller/$f" "$dest/.$f.new"
     mv -f "$dest/.$f.new" "$dest/$f"
 done

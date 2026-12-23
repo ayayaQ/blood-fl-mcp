@@ -12,7 +12,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { CHUNK = 192, HEADER = 19, FRAME = HEADER + CHUNK + 1, MAX_REPLY = 65535 };
+enum { MAX_REQUEST = 32768, CHUNK = 192, HEADER = 19, FRAME = HEADER + CHUNK + 1, MAX_REPLY = 65535 };
 static MIDIClientRef client;
 static MIDIEndpointRef source, destination;
 
@@ -98,7 +98,7 @@ static int transmit(const uint8_t *data, size_t n) {
 
 // One synchronous request at a time. Never retransmit an unconfirmed edit.
 static int32_t roundtrip(const uint8_t *data, size_t n, uint8_t *out, size_t cap) {
-    if (!n || n > 8192 || cap < MAX_REPLY) return -3;
+    if (!n || n > MAX_REQUEST || cap < MAX_REPLY) return -3;
     for (size_t i = 0; i < n; i++) if (data[i] >= 128) return -3;
     if (ensure_ports()) return -1;
     struct timespec until;
@@ -137,7 +137,7 @@ static CFMessagePortRef owner, peer;
 
 static CFDataRef forward(CFMessagePortRef port, SInt32 op, CFDataRef data, void *ctx) {
     (void)port; (void)ctx;
-    if (op != 1 || !data || CFDataGetLength(data) > 8192) return NULL;
+    if (op != 1 || !data || CFDataGetLength(data) > MAX_REQUEST) return NULL;
     uint8_t buf[MAX_REPLY];
     pthread_mutex_lock(&turn);
     int32_t n = roundtrip(CFDataGetBytePtr(data), (size_t)CFDataGetLength(data), buf, sizeof(buf));
@@ -168,7 +168,7 @@ int32_t fl_midi_ensure(void) {
 }
 
 int32_t fl_midi_exchange(const uint8_t *data, size_t n, uint8_t *out, size_t cap) {
-    if (!n || n > 8192 || cap < MAX_REPLY) return -3;
+    if (!n || n > MAX_REQUEST || cap < MAX_REPLY) return -3;
     if (fl_midi_ensure()) return -1;
     if (owner) {
         pthread_mutex_lock(&turn);

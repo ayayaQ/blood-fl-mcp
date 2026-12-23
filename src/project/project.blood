@@ -3,6 +3,8 @@ namespace fl_mcp
 // FL Studio 26. Unrelated events, including instrument and effect state,
 // are carried through verbatim. Offsets always refer to the source bytes.
 extern service ProjectIO {
+    fn patch(kind: i32, param: i32, value: f64, data: [u8], mut out: [u8]) -> i32 = "fl_patch_state"
+    fn file_state(path: [u8]) -> i32 = "fl_file_state"
     fn size(path: [u8]) -> i32 = "fl_project_size"
     fn read(path: [u8], mut out: [u8]) -> i32 = "fl_project_read"
     fn digest(a: [u8], b: [u8], mut out: [u8]) -> i32 = "fl_project_digest"

@@ -1,0 +1,137 @@
+namespace fl_mcp
+
+// A clean flag alone is not a file revision. FL chooses its own save path.
+// Inspect only the caller's named file, without guessing from the project title.
+priv fn save_guard(a: std.json.Value) -> str needs { ProjectIO } fails { SongError } {
+    let path = as_text(a,"verify_path")
+    let current = as_text(a,"mode") == "current"
+    require_song(!has_arg(a,"expected_sha256") || (current && !path.is_empty()),
+        "expected_sha256 requires mode current and verify_path")?
+    if path.is_empty() { return "" }
+    if !current {
+        require_song(ProjectIO.file_state(path) == 0,"Expected a new unused FLP version path. No save requested")?
+        return ""
+    }
+    let saved = load_project(path)?
+    let _ = parse_project(saved)?
+    let before = revision(saved,b"")?
+    require_song(!has_arg(a,"expected_sha256") || before == as_text(a,"expected_sha256"),
+        "Verification file changed. No save requested")?
+    before
+}
+
+priv fn observed_revision(path: str, state: std.json.Value) -> str needs { ProjectIO } fails { SongError } {
+    let data = load_project(path)?
+    let p = parse_project(data)?
+    require_song(p.channels.len() == unsigned(state,"channels"),"Different rack size")?
+    let ppq = unsigned(state,"ppq")
+    require_song(ppq == 0 || ppq == p.ppq,"Different project timebase")?
+    let bpm = field(state,"tempo_bpm").as_f64() ?? 0.0
+    require_song(bpm == 0.0 || (bpm*1000.0-p.tempo.to_f64()).abs() < 1.0,"Different project tempo")?
+    revision(data,b"")?
+}
+
+priv fn matching_revision(opening: bool, before: str, seen: str) -> bool {
+    !seen.is_empty() && (if opening { seen == before } else { seen != before })
+}
+
+priv struct FileRequest {
+    path: str
+    session: str
+    before: str
+    mode: str
+}
+
+priv fn wait_for_project(request: FileRequest) -> str needs { Mac,ProjectIO,std.sys.Clock } {
+    let path = request.path
+    let session = request.session
+    let before = request.before
+    let opening = request.mode == "open"
+    let start = std.sys.Clock.now()
+    let last = std.json.Value.parse("{}") ?? .Null
+    let previous_session = ""
+    let epoch: u64 = 0
+    let stable_from = start
+    let previous_hash = ""
+    let seen = ""
+    let phase = "timeout"
+    let message = "Deadline reached. Inspect the session and saved file. Do not repeat the request automatically."
+    while std.sys.Clock.now() - start < 10000000000 {
+        std.sys.Clock.sleep(std.time.millis(150))
+        let status = payload(exchange("1","fl_status","{}",false))
+        let active = as_text(status,"session_id")
+        if active.is_empty() { previous_session = ""; continue }
+        last = status.clone()
+        if !opening && active != session {
+            phase = "session_changed"
+            message = "Session changed during save. Inspect the file separately."
+            break
+        }
+        if (opening && active == session) || (field(status,"changed").as_i64() ?? 1) != 0 {
+            previous_session = ""
+            continue
+        }
+        // FL can report a clean rack before its final name/rack refresh.
+        // Wait for that invalidation before handing out editable targets.
+        if opening {
+            let current = unsigned(status,"identity_epoch")
+            if previous_session != active || epoch != current {
+                stable_from = std.sys.Clock.now()
+                epoch = current
+                previous_session = active.clone()
+                previous_hash = ""
+                continue
+            }
+            if std.sys.Clock.now() - stable_from < 1000000000 { continue }
+        }
+        if !path.is_empty() {
+            seen = try { observed_revision(path,status)? } catch {
+                SongError.Invalid { reason } => {
+                    message = "Could not verify the file. $reason. Inspect the session before retrying."
+                    previous_session = ""
+                    seen = ""
+                    continue
+                },
+            }
+            if !matching_revision(opening,before,seen) { previous_session = ""; continue }
+        }
+        if previous_session == active && previous_hash == seen {
+            phase = if path.is_empty() { "clean_unverified" } else { "confirmed" }
+            message = if path.is_empty() { "Session is clean. No verify_path supplied. Inspect the saved FLP with fl_project." }
+                else { "Observed the expected file revision and a stable clean session with matching project properties. FL does not report the active path." }
+            break
+        }
+        previous_session = active
+        previous_hash = seen.clone()
+    }
+    let requested = if opening { path.clone() } else { request.mode.clone() }
+    let filename = if path.is_empty() { "null" } else { quote(path) }
+    let hash = if seen.is_empty() { "null" } else { quote(seen) }
+    let saved = if opening { quote(before) } else if phase == "confirmed" { hash.clone() } else { "null" }
+    let body = "{\"requested\":${quote(requested)},\"state\":${quote(phase)},\"confirmed\":${phase == "confirmed"},"
+    body.push("\"path\":$filename,\"active_path_verified\":false,\"source_sha256\":$saved,\"observed_sha256\":$hash,")
+    body.push("\"previous_session\":${quote(session)},\"session_id\":${quote(as_text(last,"session_id"))},")
+    body.push("\"changed\":${field(last,"changed").encode()},\"last_observed\":${last.encode()},\"verify\":${quote(message)}}")
+    body
+}
+
+priv fn save_to_studio(id: str,a: std.json.Value,modern: bool) -> str needs { Mac,ProjectIO,std.sys.Clock } {
+    let before = try { save_guard(a)? } catch {
+        SongError.Invalid { reason } => return tool_output(id,reason,true,modern),
+    }
+    let mode = as_text(a,"mode")
+    let session = as_text(a,"expected_session")
+    let args = "{\"mode\":${quote(mode)},\"expected_session\":${quote(session)}}"
+    let raw = exchange(id,"fl_save_project",args,modern)
+    if !payload(raw).is_object() { return raw }
+    let body = wait_for_project(FileRequest { path:as_text(a,"verify_path"),session,before,mode })
+    tool_output(id,body,false,modern)
+}
+
+test "confirmation requires a new saved revision or the exact requested open revision" {
+    assert !matching_revision(false,"a","a")
+    assert matching_revision(false,"a","b")
+    assert !matching_revision(false,"","")
+    assert !matching_revision(true,"a","b")
+    assert matching_revision(true,"a","a")
+}

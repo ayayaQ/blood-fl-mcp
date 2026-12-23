@@ -1,8 +1,10 @@
 # Producing a song with Blood FL MCP
 
-See the [setup instructions](../README.md#quick-start) and [arrangement and rendering guide](usage.md). The following workflows use saved FL Studio 26 projects and the live FL Studio controller on macOS.
+See the [setup instructions](../README.md#quick-start), [arrangement and rendering guide](usage.md) and [sound design guide](sound-design.md). The following workflows use saved FL Studio 26 projects and the live FL Studio controller on macOS.
 
 ## Preview, listen and publish
+
+To start fresh, `fl_new_project` creates an empty FLP at an unused `destination`. To simplify an existing project, check `fl_dependencies` before removing any channels or arrangements. [Creating and cleaning projects](sound-design.md#start-or-clean-a-project) covers both workflows.
 
 1. Call `fl_project` and `fl_saved_mixer` with the absolute path of a trusted saved project in `source`. Check file channel IDs, pattern numbers, mixer inserts, occupied effects and the selected Playlist. FL can assign different IDs to the live and saved Channel Rack.
 2. Read `fl_edit_guide` for examples of every operation. Call `fl_preview_edit` with `source` plus `operations`. It returns the resulting project summary, changes in order and a `preview_id` without publishing an FLP.
@@ -54,9 +56,9 @@ The following `operations` group drum inserts, route a key from the kick on inse
 
 ## Sounds and notes
 
-Use `fl_library` to search `instrument`, `effect`, `sample`, `installed` or `all`. The optional `query` matches text in the path. Use `next_start` as the next page's `start`. The search reads FL Studio 2026 factory packs and plugin presets, the default user FL Studio Presets and Audio folders, and system and user Audio Plug-Ins directories. Searching does not instantiate plugins. A raw AU or VST bundle is browse-only. Use a trusted FL Studio single-plugin `.fst` in a `Generators` or `Effects` directory to load saved plugin state. Some wrappers, multi-plugin presets and older state formats are incompatible. Confirm the loaded sound by ear.
+Use `fl_library` to search `instrument`, `effect`, `sample`, `installed`, `pack` or `all`. The optional `query` matches text in the path. Use `next_start` as the next page's `start`. The search reads FL Studio 2026 factory packs and plugin presets, the default user FL Studio Presets and Audio folders, and system and user Audio Plug-Ins directories. Searching does not instantiate plugins. FLEX packs and raw AU or VST bundles are browse-only. Use a trusted FL Studio single-plugin `.fst` in a `Generators` or `Effects` directory to load saved plugin state. Some wrappers, multi-plugin presets and older state formats are incompatible. Confirm the loaded sound by ear.
 
-For the live project, `fl_presets` lists exposed presets for a plugin at `index` and `slot`. Use a global channel ID and `slot: -1` for an instrument. `fl_change_preset` requires the exact `plugin` name and `direction` of `next` or `previous`. It changes the open plugin and can replace unsaved settings. The MCP sends the edit once and polls for a name change. Some plugins leave names blank. Check `name_change_confirmed` and reread `fl_parameters` before trying anything else.
+For the live project, `fl_presets` lists exposed presets for a plugin at `index` and `slot`. Use a global channel ID and `slot: -1` for an instrument. `fl_select_preset` previews a change by ID. To move one step, `fl_change_preset` requires a matching `plugin` name and `direction` of `next` or `previous`. It changes the open plugin and can replace unsaved settings. The MCP sends the edit once and polls for a name change. Some plugins leave names blank. Check `name_change_confirmed` and reread `fl_parameters` before trying anything else.
 
 In a saved project, `clone`, `load_instrument` and `load_sample` create new channels above the largest file channel ID. A new instrument or sample needs a `name` and a `path`. An optional `insert` routes it to the mixer. Samples can use WAV, AIFF or FLAC up to 1 GiB. The Sampler references the audio file on disk. The project must already contain a supported Sampler or instrument channel for the native layout. Add material to the new channel using `notes` or `remap`. Audition with `scope` set to `channel` and `ids` containing the new file channel ID.
 
@@ -95,7 +97,7 @@ Try the following replacement in a scratch pattern to hear an 808 glide. The sli
 | `channel_volume`, `channel_pan`, `pitch`, `cutoff`, `resonance` | file `channel` |
 | `instrument_parameter` | file `channel` and `parameter` |
 
-Use `fl_parameters` to find the exact normalized parameter ID for a synth or effect, including a plugin's own filter. Channel cutoff and resonance address FL's channel controls. The instrument must respond to the chosen control. Pitch center is 0.5. Audition small changes first. These envelopes affect the Playlist and will be absent from an isolated pattern render.
+Use `fl_find_parameters` to look up a synth or effect control. For FLEX macros, include `expected_name` and `expected_preset` on both new links and curve edits. See [static patch edits](sound-design.md#audition-a-saved-patch) for the supported layouts and live lookup option. Channel cutoff and resonance address FL's channel controls. The instrument must respond to the chosen control. Pitch center is 0.5 in normalized units or zero with `unit` set to `semitones` or `cents`. [Check pitch range](sound-design.md#write-a-pitch-bend) before auditioning. These envelopes affect the Playlist and will be absent from an isolated pattern render.
 
 ```json
 [
@@ -112,12 +114,16 @@ Read `fl_automation` with a type 5 file channel ID to inspect a native v3 point 
 
 | Tool | Result |
 | --- | --- |
-| `fl_save_project` | Stop playback and supply `expected_session` from `fl_status`. `mode: "new_version"` requests FL's numbered save. `mode: "current"` can overwrite the named file. An untitled project can prompt for a location. Verify the file on disk with `fl_project` because the save is asynchronous. |
+| `fl_save_project` | Stop playback and supply `expected_session` from `fl_status`. `mode: "new_version"` requests FL's numbered save. `mode: "current"` can overwrite the open project. For a current save you can also pass its pre-save `expected_sha256` with `verify_path`. An untitled project can prompt for a location. |
 | `fl_checkpoint` | Copies a saved FLP and verifies the copy. Use optional `expected_sha256` or `destination`. Without a destination the next free `checkpoint 001` through `checkpoint 999` is used. |
 | `fl_restore_checkpoint` | Supply the checkpoint as `source` and its digest as `expected_sha256`. Publishes a separate restored file and returns its path. |
-| `fl_open_project` | Supply a trusted `source`, its `expected_sha256` and the current `expected_session`. Refuses a dirty project, playback or armed recording. The launch is asynchronous. Verify a changed session ID, channels and timeline before further work. |
+| `fl_open_project` | Supply a trusted `source`, its `expected_sha256` and the current `expected_session`. Refuses a dirty project, playback or armed recording. Waits for a new clean session with a stable channel count, PPQ and tempo matching the file, then checks its digest. Inspect `confirmed` and `last_observed` before further work. |
 
-FL Studio may report a blank project title, and the live controller does not always know the file path. Use an explicit path for saved work. A project checkpoint copies the FLP alone. Keep the associated samples, presets and plugin installations available.
+**FL chooses where it saves.** `verify_path` tells the MCP which file to observe. It cannot redirect a save. For `new_version`, use an unused path where you expect the numbered file. For `current`, use the actual existing path. Both modes check for a changed revision and a clean session. With no path a clean save reports `clean_unverified`.
+
+For saves and opens, check `confirmed`, `state`, `session_id`, `observed_sha256` and `last_observed`. After a timeout or session change, inspect the FL window and use `fl_status` and `fl_project` before retrying. The controller cannot report the absolute path of the active project. Even a confirmed result has `active_path_verified: false`. Check the open file in FL before overwriting anything.
+
+A project checkpoint copies the FLP alone. Keep the associated samples, presets and plugin installations available.
 
 ## Stems and measurements
 

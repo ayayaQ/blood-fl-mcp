@@ -18,7 +18,8 @@
 static const char *roots[]={
     PATCHES "/Plugin database", PATCHES "/Plugin presets", PATCHES "/Packs",
     "~" USERFL "/Presets/Plugin database", "~" USERFL "/Presets/Plugin presets",
-    "~" USERFL "/Audio", "/Library/Audio/Plug-Ins", "~/Library/Audio/Plug-Ins"
+    "~" USERFL "/Audio", "/Library/Audio/Plug-Ins", "~/Library/Audio/Plug-Ins",
+    "~" USERFL "/Presets/Packs/FLEX", "~" USERFL "/Packs/FLEX"
 };
 
 static int folder(char *dst, size_t index) {
@@ -50,10 +51,11 @@ static int fst_type(const char *p) {
     return ok;
 }
 
-// 1 instrument FST, 2 effect FST, 3 sample, 4 installed AU/VST bundle.
+// 1 instrument FST, 2 effect FST, 3 sample, 4 installed AU/VST bundle, 5 FLEX pack.
 // The latter are browse-only. Loading uses a saved FL plugin preset.
 static int kind_for(const char *p) {
     if (is_sample(p)) return 3;
+    if (ends(p,".flexpack") || ends(p,".flex2pack")) return 5;
     if (ends(p,".fst")) {
         if (strcasestr(p,"/Generators/")) return 1;
         if (strcasestr(p,"/Effects/")) return 2;
@@ -92,7 +94,7 @@ static int order(const FTSENT **a,const FTSENT **b) {
 // Reject line breaks and unknown byte sequences at the Blood boundary.
 int32_t fl_catalog(const uint8_t *s,size_t n,int32_t want,int32_t skip,int32_t limit,
                    uint8_t *out,size_t cap) {
-    if (n>256 || want<0 || want>4 || skip<0 || limit<1 || limit>64 || cap<2) return -1;
+    if (n>256 || want<0 || want>5 || skip<0 || limit<1 || limit>64 || cap<2) return -1;
     char query[257];
     if (n) memcpy(query,s,n);
     query[n]=0;

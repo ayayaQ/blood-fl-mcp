@@ -40,9 +40,12 @@ priv fn automation_address(b: [u8],p: Project,op: std.json.Value) -> u64 fails {
     channel*65536+control
 }
 
-priv fn read_points(p: Project,op: std.json.Value) -> Vec<Breakpoint> fails { SongError } {
-    if as_text(op,"op") == "curve" { shape(op,["op","channel","points"])? }
-    else { shape(op,["op","target","channel","insert","slot","parameter","bar","track","points","name"])? }
+priv fn read_points(p: Project,op: std.json.Value,scale: f64) -> Vec<Breakpoint> fails { SongError } {
+    let keys: Vec<str> = ["op","channel","points","unit","pitch_range_semitones","plugin","expected_preset","expected_name","live_index","instance_id"]
+    if as_text(op,"op") != "curve" {
+        for k in ["target","insert","slot","parameter","bar","track","name"] { keys.push(k.clone()) }
+    }
+    shape(op,keys)?
     let rows = field(op,"points")
     require_song(rows.is_array() && rows.len() >= 2 && rows.len() <= 4096,"Supply 2 to 4096 [beat, level] automation points")?
     let points: Vec<Breakpoint> = []
@@ -51,8 +54,10 @@ priv fn read_points(p: Project,op: std.json.Value) -> Vec<Breakpoint> fails { So
         let row = rows.at(i) ?? .Null
         require_song(row.is_array() && row.len() == 2,"Expected [beat, level]")?
         let beat = (row.at(0) ?? .Null).as_f64() ?? -1.0
-        let level = (row.at(1) ?? .Null).as_f64() ?? -1.0
-        require_song(beat >= 0.0 && beat <= 16384.0 && level >= 0.0 && level <= 1.0,"Automation beat must be 0..16384 and level 0..1")?
+        let raw = (row.at(1) ?? .Null).as_f64() ?? -1000000.0
+        let level = if scale > 0.0 { 0.5+raw/(2.0*scale) } else { raw }
+        require_song(beat >= 0.0 && beat <= 16384.0 && level >= 0.0 && level <= 1.0,
+            "Automation beat must be 0..16384. Use levels 0..1 or bends inside the channel pitch range")?
         let tick = (beat*p.ppq.to_f64()).round().to_u64()
         require_song((i == 0 && beat == 0.0) || (i > 0 && tick > last),"Start at beat 0. Keep points in ascending order at least one tick apart")?
         points.push(Breakpoint { tick, level })
@@ -148,9 +153,11 @@ priv fn automation_channel(b: [u8],p: Project,id: u64,label: str,curve: [u8]) ->
     buf
 }
 
-priv fn automate(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
-    let points = if as_text(op,"op") == "duck" { duck_points(b,p,op,mut log)? } else { read_points(p,op)? }
+priv fn automate(b: [u8],p: Project,op: std.json.Value,live: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
     let location = automation_address(b,p,op)?
+    check_link(b,p,location,op,live)?
+    let points = if as_text(op,"op") == "duck" { duck_points(b,p,op,mut log)? }
+        else { read_points(p,op,pitch_scale(b,p,location,op,mut log)?)? }
     let id = new_channel(p)?
     let label = display_name(op)?
     let bar = bar_tick(op,p)?
@@ -215,6 +222,9 @@ priv fn curve_view(b: [u8],p: Project,args: std.json.Value) -> str needs { Proje
     let limit = field(args,"limit").as_u64() ?? 64
     let active = false
     let links: Vec<str> = []
+    let span = 0.0
+    let pitch = false
+    let musical: Vec<str> = []
     let rows: Vec<str> = []
     let name = ""
     let position = 0.0
@@ -223,7 +233,14 @@ priv fn curve_view(b: [u8],p: Project,args: std.json.Value) -> str needs { Proje
         let e = p.events[i]
         if e.code == 227 && e.end-e.data >= 12 && word(b,e.data+2) == channel {
             require_song(links.len() < 512,"Too many controller links")?
-            links.push(control_summary(dword(b,e.data+8)))
+            let address = dword(b,e.data+8)
+            links.push(control_summary(address))
+            if address%65536 == 4 && address/65536 < 4096 {
+                pitch = true
+                if e.end-e.data == 20 && dword(b,e.data+12) == 8 && dword(b,e.data+16) == 469 {
+                    span = pitch_span(b,p,address)?
+                }
+            }
         }
         if e.code == 64 { active = word(b,e.data) == channel }
         if !active { continue }
@@ -239,19 +256,44 @@ priv fn curve_view(b: [u8],p: Project,args: std.json.Value) -> str needs { Proje
             let level = ProjectIO.real(std.bytes.load_u64_le(b,at+8))
             require_song(delta >= 0.0 && delta < 10000000.0 && level >= -1.0 && level <= 2.0,"Invalid automation point")?
             position += delta
-            if j >= first && j < first+limit { rows.push("[$position,$level]") }
+            if j >= first && j < first+limit {
+                rows.push("[$position,$level]")
+                if span > 0.0 { musical.push("[$position,${(level-0.5)*2.0*span}]") }
+            }
         }
     }
     require_song(n > 0,"No automation on this channel. Read fl_project and choose a type 5 channel")?
-    "{\"channel\":$channel,\"name\":${quote(name)},\"links\":${list_json(links)},\"point_count\":$n,\"length_beats\":$position,\"start\":$first,\"points\":${list_json(rows)}}"
+    let extra = if pitch && links.len() == 1 { pitch_fields(span) } else { "" }
+    if span > 0.0 && links.len() == 1 { extra.push(",\"semitone_points\":${list_json(musical)}") }
+    "{\"channel\":$channel,\"name\":${quote(name)},\"links\":${list_json(links)},\"point_count\":$n,\"length_beats\":$position,\"start\":$first,\"points\":${list_json(rows)}$extra}"
 }
 
 // Replace the main curve only. FL can reuse an automation channel in several
 // arrangements, so require an unchanged time span and leave clip windows alone.
-priv fn replace_points(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
+priv fn replace_points(b: [u8],p: Project,op: std.json.Value,live: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
     let id = edit_int(op,"channel",4095)?
-    let points = read_points(p,op)?
     let old = std.json.Value.parse(curve_view(b,p,op)?) ?? .Null
+    let links = field(old,"links")
+    let location: u64 = 0
+    for i in 0..links.len() {
+        location = unsigned(links.at(i) ?? .Null,"control")
+        check_link(b,p,location,op,live)?
+    }
+    if links.len() != 1 {
+        require_song(!has_arg(op,"unit") && !has_arg(op,"pitch_range_semitones") && !has_arg(op,"expected_preset") &&
+            !has_arg(op,"expected_name") && !has_arg(op,"plugin"),"Named guards and musical units need exactly one link")?
+    }
+    let scale = pitch_scale(b,p,location,op,mut log)?
+    if scale > 0.0 {
+        for i in 0..p.first_arr {
+            let link = p.events[i]
+            if link.code == 227 && link.end-link.data >= 12 && word(b,link.data+2) == id {
+                require_song(link.end-link.data == 20 && dword(b,link.data+12) == 8 && dword(b,link.data+16) == 469,
+                    "Custom link mapping. Use normalized values")?
+            }
+        }
+    }
+    let points = read_points(p,op,scale)?
     let beats = field(old,"length_beats").as_f64() ?? -1.0
     require_song(beats > 0.0 && beats <= 16384.0 && (beats*p.ppq.to_f64()).round().to_u64() == points[points.len()-1].tick,
         "Keep the final point at $beats beats to preserve all existing clip placements")?

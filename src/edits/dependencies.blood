@@ -1,0 +1,163 @@
+namespace fl_mcp
+
+// All arrangements contribute to the counts, including muted clips. Never
+// infer that a channel is unused just because its current pattern is empty.
+priv struct Dependencies {
+    notes: Map<u64,u64> = Map.new()
+    clips: Map<u64,u64> = Map.new()
+    links: Map<u64,u64> = Map.new()
+    events: Map<u64,u64> = Map.new()
+    members: Map<u64,u64> = Map.new()
+    kinds: Map<u64,u64> = Map.new()
+    names: Map<u64,str> = Map.new()
+    sizes: Map<u64,u64> = Map.new()
+    labels: Map<u64,str> = Map.new()
+    markers: Map<u64,u64> = Map.new()
+    unsafe_tracks: bool = false
+    end: u64 = 0
+}
+
+priv fn bump(mut values: Map<u64,u64>,id: u64) {
+    let n = values.lookup(id) ?? 0
+    values.insert(id,n+1)
+}
+
+priv fn dependencies(b: [u8],p: Project) -> Dependencies fails { SongError } {
+    let refs = Dependencies {}
+    let channel: u64 = 65536
+    let arrangement: u64 = 0
+    for i in 0..p.events.len() {
+        let e = p.events[i]
+        let len = e.end-e.data
+        let k = e.code
+        if k == 100 { refs.end = i; break }
+        if k == 64 { channel = word(b,e.data) }
+        if k == 21 && channel < 65536 { refs.kinds.insert(channel,b[e.data].to_u64()) }
+        if k == 203 && channel < 65536 { refs.names.insert(channel,event_text(b,e)) }
+        if k == 94 { bump(mut refs.members,word(b,e.data)) }
+        if k == 160 { bump(mut refs.members,dword(b,e.data)) }
+        if k == 224 {
+            for n in 0..len/24 { bump(mut refs.notes,word(b,e.data+n*24+6)) }
+        }
+        if k == 223 || k == 216 {
+            require_song(len%12 == 0,"Unknown controller event format. Cannot check dependencies")?
+            for n in 0..len/12 { bump(mut refs.events,word(b,e.data+n*12+6)) }
+        }
+        if k == 226 || k == 227 {
+            require_song(len == 20,"Unknown controller link layout. Cannot check dependencies")?
+            if k == 227 { bump(mut refs.links,word(b,e.data+2)) }
+            bump(mut refs.links,word(b,e.data+10))
+        }
+        if k == 99 { arrangement = word(b,e.data) }
+        if i < p.first_arr { continue }
+        if k == 241 { refs.labels.insert(arrangement,event_text(b,e)) }
+        if k == 148 || k == 205 || k == 239 { bump(mut refs.markers,arrangement) }
+        if k == 238 {
+            // Non-default bindings in a track record may refer to a rack
+            // channel. Refuse cleanup when they cannot be interpreted.
+            if len != 70 || dword(b,e.data+53) != 4294967295 || dword(b,e.data+57) != 4294967295 {
+                refs.unsafe_tracks = true
+                bump(mut refs.markers,arrangement)
+            }
+        }
+        if k == 233 {
+            require_song(len%88 == 0 && !refs.sizes.contains(arrangement),"Unrecognized Playlist items")?
+            refs.sizes.insert(arrangement,len/88)
+            for n in 0..len/88 {
+                let at = e.data+n*88
+                let item = word(b,at+6)
+                if item <= word(b,at+4) { bump(mut refs.clips,item) }
+            }
+        }
+    }
+    require_song(refs.end > p.first_arr && refs.sizes.len() == p.arrangements.len(),"Incomplete arrangement structure")?
+    refs
+}
+
+priv fn channel_report(p: Project,refs: Dependencies,ch: u64) -> str {
+    let notes = refs.notes.lookup(ch) ?? 0
+    let clips = refs.clips.lookup(ch) ?? 0
+    let links = refs.links.lookup(ch) ?? 0
+    let events = refs.events.lookup(ch) ?? 0
+    let members = refs.members.lookup(ch) ?? 0
+    let kind = refs.kinds.lookup(ch) ?? 65536
+    let why: Vec<str> = []
+    if notes > 0 { why.push(quote("Pattern notes")) }
+    if clips > 0 { why.push(quote("Playlist clips")) }
+    if links > 0 { why.push(quote("Controller links")) }
+    if events > 0 { why.push(quote("Initialized or pattern controls")) }
+    if members > 0 { why.push(quote("Layer or loop references")) }
+    if kind != 0 && kind != 2 { why.push(quote("Only Samplers and generators can be removed")) }
+    if refs.unsafe_tracks { why.push(quote("Unrecognized Playlist track bindings")) }
+    if p.instruments.len() <= 1 { why.push(quote("Keep one playable channel")) }
+    let name = refs.names.lookup(ch) ?? ""
+    "{\"channel\":$ch,\"name\":${quote(name)},\"type\":$kind,\"notes\":$notes,\"clips\":$clips,\"links\":$links,\"controller_events\":$events,\"layer_or_loop_references\":$members,\"removable\":${why.is_empty()},\"blockers\":${list_json(why)}}"
+}
+
+priv fn arrangement_report(p: Project,refs: Dependencies,id: u64) -> str {
+    let why: Vec<str> = []
+    let name = refs.labels.lookup(id) ?? ""
+    let count = refs.sizes.lookup(id) ?? 0
+    if id == p.selected { why.push(quote("Selected arrangement")) }
+    if count > 0 { why.push(quote("Playlist clips")) }
+    if (refs.markers.lookup(id) ?? 0) > 0 { why.push(quote("Markers, named tracks or custom bindings")) }
+    "{\"arrangement\":$id,\"name\":${quote(name)},\"clips\":$count,\"selected\":${id == p.selected},\"removable\":${why.is_empty()},\"blockers\":${list_json(why)}}"
+}
+
+priv fn dependency_report(b: [u8],p: Project,a: std.json.Value) -> str needs { ProjectIO } fails { SongError } {
+    let refs = dependencies(b,p)?
+    let channels: Vec<str> = []
+    let arrangements: Vec<str> = []
+    let ch = has_arg(a,"channel")
+    let arr = has_arg(a,"arrangement")
+    for i in p.channels {
+        if (ch && i == unsigned(a,"channel")) || (!ch && !arr) { channels.push(channel_report(p,refs,i)) }
+    }
+    for i in 0..p.arrangements.len() {
+        if (arr && i == unsigned(a,"arrangement")) || (!arr && !ch) { arrangements.push(arrangement_report(p,refs,i)) }
+    }
+    require_song((!ch || !channels.is_empty()) && (!arr || !arrangements.is_empty()),"No matching file channel or arrangement")?
+    "{\"source_sha256\":${quote(revision(b,b"")?)},\"channels\":${list_json(channels)},\"arrangements\":${list_json(arrangements)},\"scope\":\"Native records across all arrangements. Plugin-internal dependencies cannot be inspected. Preview before removing.\"}"
+}
+
+priv fn remove_unused(b: [u8],p: Project,a: std.json.Value,mut log: str) -> std.bytes.Bytes fails { SongError } {
+    let refs = dependencies(b,p)?
+    let channel = as_text(a,"op") == "remove_channel"
+    let id = if channel { edit_int(a,"channel",65535)? } else { edit_int(a,"arrangement",255)? }
+    let report = if channel {
+        shape(a,["op","channel"])?
+        require_song(p.channels.contains(id),"No matching file channel")?
+        channel_report(p,refs,id)
+    } else {
+        shape(a,["op","arrangement"])?
+        require_song(id < p.arrangements.len(),"No matching arrangement")?
+        arrangement_report(p,refs,id)
+    }
+    let item = std.json.Value.parse(report) ?? .Null
+    require_song(field(item,"removable").as_bool() ?? false,"Cannot remove. ${field(item,"blockers").encode()}. Inspect fl_dependencies")?
+    log.push(",\"dependencies\":$report")
+    if channel {
+        let block = channel_block(b,p,id,false)?
+        let start = p.events[block.start].start
+        let end = p.events[block.end-1].end
+        for i in block.start+1..block.end {
+            let k = p.events[i].code
+            require_song(k != 64 && k != 65 && k != 226 && k != 227,"Unrecognized channel block")?
+        }
+        return splice(b,start,end,b"",p.channels.len()-1)?
+    }
+    let begin = p.arrangements[id]
+    let end = p.arrangements.get_cloned(id+1) ?? refs.end
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b[0..p.events[begin].start])
+    for i in end..refs.end {
+        let e = p.events[i]
+        if e.code == 99 { emit_number(mut out,99,word(b,e.data)-1) }
+        else { out.push_bytes(b[e.start..e.end]) }
+    }
+    let selected = if id < p.selected { p.selected-1 } else { p.selected }
+    emit_number(mut out,100,selected)
+    out.push_bytes(b[p.events[refs.end].end..b.len()])
+    log.push(",\"selected_arrangement\":$selected")
+    edited_file(move out,p.channels.len())?
+}

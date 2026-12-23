@@ -103,12 +103,17 @@ priv fn process_line(line: str, tools: Vec<Tool>, offline: bool) -> str needs { 
             }
             if file_tool(name) {
                 let obj = std.json.Value.parse(args) ?? .Null
-                let summary = try { project_call(name, obj)? } catch {
+                let summary = try { project_call(name, obj,offline)? } catch {
                     SongError.Invalid { reason } => return tool_output(id, reason, true, modern),
                 }
                 return tool_output(id, summary, false, modern)
             }
             if offline { return tool_output(id, "MIDI disabled for offline testing", true, modern) }
+            if name == "fl_save_project" {
+                return save_to_studio(id,std.json.Value.parse(args) ?? .Null,modern)
+            }
+            if name == "fl_set_parameter" || name == "fl_set_parameters" { return parameter_write(id,name,args,modern) }
+            if name == "fl_select_preset" { return select_preset(id,args,modern) }
             if name == "fl_change_preset" { return preset_transition(id,args,modern) }
             exchange(id, name, args, modern)
         },

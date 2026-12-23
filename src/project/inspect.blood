@@ -47,6 +47,7 @@ priv fn summarize(b: [u8], p: Project, args: std.json.Value, default_limit: u64)
         let e = p.events[i]
         if e.code == 65 || e.code == 64 || e.code == 99 {
             if channel != 65536 {
+                if p.instruments.contains(channel) { details.push(pitch_fields(native_span(plugin))) }
                 channel_rows.push("{\"channel\":$channel,\"name\":${quote(channel_name)},\"plugin\":${quote(plugin)},\"type\":$channel_type$details}")
                 details = ""
                 channel = 65536
@@ -57,6 +58,9 @@ priv fn summarize(b: [u8], p: Project, args: std.json.Value, default_limit: u64)
         if e.code == 64 { channel = word(b,e.data) }
         else if e.code == 21 { channel_type = b[e.data].to_u64() }
         else if e.code == 201 && channel != 65536 { plugin = event_text(b,e) }
+        else if e.code == 213 && channel != 65536 && same_plugin(plugin,"FLEX") {
+            details.push(flex_summary(b[e.data..e.end]))
+        }
         else if e.code == 203 && channel != 65536 { channel_name = event_text(b,e) }
         else if e.code == 104 && channel != 65536 { details.push(",\"mixer_track\":${word(b,e.data)}") }
         else if e.code == 22 && channel != 65536 { details.push(",\"mixer_track\":${b[e.data]}") }
@@ -123,15 +127,17 @@ priv fn summarize(b: [u8], p: Project, args: std.json.Value, default_limit: u64)
     summary
 }
 
-priv fn project_call(name: str, args: std.json.Value) -> str needs { ProjectIO } fails { SongError } {
+priv fn project_call(name: str, args: std.json.Value,offline: bool) -> str needs { ProjectIO,Mac,std.sys.Clock } fails { SongError } {
+    if name == "fl_new_project" { return new_project(args)? }
     if name == "fl_library" { return library(args)? }
     if name == "fl_edit_guide" { return edit_guide() }
-    if name == "fl_preview_edit" || name == "fl_write_edit" { return edit_call(args,name == "fl_write_edit")? }
+    if name == "fl_preview_edit" || name == "fl_write_edit" { return edit_call(args,name == "fl_write_edit",offline)? }
     let path = as_text(args,"source")
     let b = load_project(path)?
     let p = parse_project(b)?
     if name == "fl_saved_mixer" { return saved_mixer(b,p,args)? }
     if name == "fl_automation" { return curve_view(b,p,args)? }
+    if name == "fl_dependencies" { return dependency_report(b,p,args)? }
     if name == "fl_project" {
         let digest = revision(b,b"")?
         return "{\"source\":${quote(path)},\"source_sha256\":${quote(digest)},${summarize(b,p,args,64)?}}"

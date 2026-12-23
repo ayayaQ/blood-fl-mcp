@@ -100,7 +100,7 @@ class Arrangement(unittest.TestCase):
         self.src.write_bytes(fixture(ppq=192))
         orig = call(PROJECT, dict(source=str(self.src), pattern=1))
         self.assertEqual(orig["notes"], [[0, 0, 60, 100, 0]])
-        self.assertEqual(orig["channels"][-2], dict(channel=12, type=2, name="Keys", plugin="Generator"))
+        self.assertEqual(orig["channels"][-2], dict(channel=12, type=2, name="Keys", plugin="Generator", pitch_range_semitones=None))
         self.assertFalse(orig["song_mode"])
         write = self.write_args(self.args)
         self.assertEqual(list(self.root.iterdir()), [self.src])

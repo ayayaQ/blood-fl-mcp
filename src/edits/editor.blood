@@ -4,6 +4,7 @@ priv struct Changes {
     data: std.bytes.Bytes
     preview: str
     report: str
+    mapping: str
 }
 
 priv fn check_edit_args(a: std.json.Value) -> str {
@@ -58,16 +59,18 @@ priv fn splice(b: [u8], start: u64, end: u64, data: [u8], count: u64) -> std.byt
     edited_file(move out,count)?
 }
 
-priv fn one_edit(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
+priv fn one_edit(b: [u8],p: Project,op: std.json.Value,live: std.json.Value,mut log: str) -> std.bytes.Bytes needs { ProjectIO } fails { SongError } {
     let k = as_text(op,"op")
     log.push("\"op\":${quote(k)}")
     if k == "clone" || k == "load_instrument" || k == "load_sample" || k == "load_effect" {
         return sound_edit(b,p,op,mut log)?
     }
     if k == "notes" { return single_pattern(b,p,op,mut log)? }
+    if k == "parameter" { return static_parameter(b,p,op,live,mut log)? }
+    if k == "remove_channel" || k == "remove_arrangement" { return remove_unused(b,p,op,mut log)? }
     if k == "clip" || k == "add_clip" { return clip_edit(b,p,op,mut log)? }
-    if k == "automation" || k == "duck" { return automate(b,p,op,mut log)? }
-    if k == "curve" { return replace_points(b,p,op,mut log)? }
+    if k == "automation" || k == "duck" { return automate(b,p,op,live,mut log)? }
+    if k == "curve" { return replace_points(b,p,op,live,mut log)? }
     if k == "route" { return route_edit(b,p,op,mut log)? }
     if k == "mix" { return mixer_edit(b,p,op,mut log)? }
     if k == "sidechain" {
@@ -79,7 +82,7 @@ priv fn one_edit(b: [u8],p: Project,op: std.json.Value,mut log: str) -> std.byte
     fail .Invalid("Unknown edit operation. Read fl_edit_guide")
 }
 
-priv fn edit_program(src: [u8],args: std.json.Value) -> Changes needs { ProjectIO } fails { SongError } {
+priv fn edit_program(src: [u8],args: std.json.Value,offline: bool) -> Changes needs { ProjectIO,Mac,std.sys.Clock } fails { SongError } {
     let ops = operations(args)?
     require_song(ops.is_array() && ops.len() > 0 && ops.len() <= 64,"Expected an array of 1 to 64 operations")?
     let b = std.bytes.Bytes.with_capacity(src.len())
@@ -89,10 +92,12 @@ priv fn edit_program(src: [u8],args: std.json.Value) -> Changes needs { ProjectI
     let p = parse_project(b)?
     require_song(p.beats == 4 && p.unit == 4,"Edits require a saved 4/4 project")?
     let work: u64 = 0
+    let compact = false
     for i in 0..ops.len() {
         work += b.len()
         require_song(work <= 536870912,"Split large projects into smaller edit batches")?
         let item = ops.at(i) ?? .Null
+        if as_text(item,"op") == "remove_channel" { compact = true }
         if as_text(item,"op") == "load_sample" {
             let digest = std.bytes.Bytes.zeroed(32)
             require_song(ProjectIO.sample_hash(as_text(item,"path"),mut digest.slice_mut(0,32)) == 0,
@@ -100,29 +105,36 @@ priv fn edit_program(src: [u8],args: std.json.Value) -> Changes needs { ProjectI
             samples.push_bytes(digest)
         }
         let info = "{"
-        let next = try { one_edit(b,p,item,mut info)? } catch {
+        let next = try {
+            let guard = live_mapping(item,offline)?
+            one_edit(b,p,item,guard,mut info)?
+        } catch {
             SongError.Invalid { reason } => fail .Invalid("Operation ${i+1} failed. $reason"),
         }
         let after = parse_project(next)?
-        require_song(p.arrangements.len() == after.arrangements.len() && p.selected == after.selected &&
+        let drop = as_text(item,"op") == "remove_arrangement"
+        let selected = if drop && unsigned(item,"arrangement") < p.selected { p.selected-1 } else { p.selected }
+        let expected = if drop { p.arrangements.len()-1 } else { p.arrangements.len() }
+        require_song(expected == after.arrangements.len() && selected == after.selected &&
             p.ppq == after.ppq && p.tempo == after.tempo,"Unexpected change to the project structure")?
         info.push("}")
         logs.push(move info)
         b = move next
         p = move after
     }
+    let mapping = if compact { compact_rack(mut b,p)? } else { "" }
     let token = revision(src,b)?
     if !samples.is_empty() { token = revision(token,samples)? }
-    Changes { data: move b, preview: move token, report:list_json(logs) }
+    Changes { data: move b, preview: move token, report:list_json(logs), mapping }
 }
 
-priv fn edit_call(args: std.json.Value, write: bool) -> str needs { ProjectIO } fails { SongError } {
+priv fn edit_call(args: std.json.Value, write: bool,offline: bool) -> str needs { ProjectIO,Mac,std.sys.Clock } fails { SongError } {
     let path = as_text(args,"source")
     let original = load_project(path)?
-    let changes = edit_program(original,args)?
+    let changes = edit_program(original,args,offline)?
     let p = parse_project(changes.data)?
     let report = summarize(changes.data,p,args,64)?
-    let info = "{\"source\":${quote(path)},\"preview_id\":${quote(changes.preview)},\"written\":$write,\"changes\":${changes.report},"
+    let info = "{\"source\":${quote(path)},\"preview_id\":${quote(changes.preview)},\"written\":$write,\"changes\":${changes.report}${changes.mapping},"
     if write {
         require_song(changes.preview == as_text(args,"preview_id"),"Stale edit preview. Run fl_preview_edit on the current source and assets")?
         let dst = as_text(args,"destination")

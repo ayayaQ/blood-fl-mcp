@@ -111,7 +111,7 @@ priv fn prepare_render(move b: std.bytes.Bytes, p: Project, warmup: u64, digest:
     Audition { data: move b, tempo: p.tempo.to_f64()/1000.0, warmup, expected: seconds, onset, fingerprint: digest.clone() }
 }
 
-priv fn load_audition(path: str, args: std.json.Value) -> Audition needs { ProjectIO } fails { SongError } {
+priv fn load_audition(path: str, args: std.json.Value) -> Audition needs { ProjectIO,Mac,std.sys.Clock } fails { SongError } {
     let b = load_project(path)?
     let p = parse_project(b)?
     let digest = revision(b,b"")?
@@ -119,7 +119,7 @@ priv fn load_audition(path: str, args: std.json.Value) -> Audition needs { Proje
         "The saved FLP differs from the inspected revision. Read fl_project before rendering it")?
     let token = ""
     if has_arg(args,"operations") || has_arg(args,"edits_file") {
-        let edit = edit_program(b,args)?
+        let edit = edit_program(b,args,false)?
         token = edit.preview.clone()
         let data = edit.data.view_of()
         let replacement = std.bytes.Bytes.with_capacity(data.len())
@@ -190,7 +190,7 @@ priv fn signal_warnings(metrics: str) -> str {
     list_json(notes)
 }
 
-priv fn audio_call(name: str, a: std.json.Value, offline: bool) -> AudioReply needs { ProjectIO, AudioIO } fails { SongError } {
+priv fn audio_call(name: str, a: std.json.Value, offline: bool) -> AudioReply needs { ProjectIO, AudioIO,Mac,std.sys.Clock } fails { SongError } {
     if meter_tool(name) { return meter_audio(name,a)? }
     let render = render_tool(name)
     require_song(!render || !offline, "Launching FL Studio is disabled in --offline mode. Use fl_listen on an existing WAV")?

@@ -1,0 +1,56 @@
+namespace fl_mcp
+
+// Normalized FL channel pitch automation bends 48 semitones each way
+// on calibrated native generators. This is not the GUI knob's range.
+priv fn native_span(plugin: str) -> f64 {
+    if same_plugin(plugin,"Sytrus") || same_plugin(plugin,"FLEX") { 48.0 } else { 0.0 }
+}
+
+priv fn pitch_fields(span: f64) -> str {
+    if span > 0.0 { ",\"pitch_range_semitones\":$span" } else { ",\"pitch_range_semitones\":null" }
+}
+
+priv fn pitch_span(b: [u8],p: Project,location: u64) -> f64 fails { SongError } {
+    if location/65536 >= 4096 || location%65536 != 4 { return 0.0 }
+    let info = sound_id(b,p,location)?
+    native_span(info.plugin)
+}
+
+priv fn check_link(b: [u8],p: Project,location: u64,op: std.json.Value,live: std.json.Value) fails { SongError } {
+    let param = location%65536 >= 0x8000
+    if param {
+        let info = sound_id(b,p,location)?
+        let _ = check_control(info,location%65536-0x8000,op,live)?
+    } else {
+        require_song(!has_arg(op,"plugin") && !has_arg(op,"expected_preset") && !has_arg(op,"expected_name"),
+            "Plugin guards require a parameter target")?
+    }
+}
+
+priv fn pitch_scale(b: [u8],p: Project,location: u64,op: std.json.Value,mut log: str) -> f64 fails { SongError } {
+    let unit = if has_arg(op,"unit") { as_text(op,"unit") } else { "normalized" }
+    if unit == "normalized" {
+        require_song(!has_arg(op,"pitch_range_semitones"),"A pitch range requires semitones or cents")?
+        return 0.0
+    }
+    require_song((unit == "semitones" || unit == "cents") && location/65536 < 4096 && location%65536 == 4,
+        "Use unit semitones or cents only with a single channel pitch target")?
+    let span = pitch_span(b,p,location)?
+    let supplied = has_arg(op,"pitch_range_semitones")
+    if supplied {
+        let given = edit_real(op,"pitch_range_semitones",0.01,120.0)?
+        require_song(span == 0.0 || given == span,"Supplied pitch range conflicts with the calibrated range")?
+        span = given
+    }
+    require_song(span > 0.0,"Unknown pitch range. Use normalized points or supply your measured pitch_range_semitones")?
+    log.push(",\"unit\":${quote(unit)},\"pitch_range_semitones\":$span,\"range_supplied\":$supplied")
+    if unit == "semitones" { span } else { span*100.0 }
+}
+
+test "only calibrated channel pitch targets have musical units" {
+    assert native_span("SYTRUS") == 48.0
+    assert native_span("FLEX") == 48.0
+    assert native_span("Other") == 0.0
+    assert same_plugin("Fruity parametric EQ 2","Fruity Parametric EQ 2")
+    assert !same_plugin("Fruity parametric EQ 2","Fruity parametric EQ 3")
+}

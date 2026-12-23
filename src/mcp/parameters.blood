@@ -1,0 +1,132 @@
+namespace fl_mcp
+
+priv fn long_label(key: str) -> bool {
+    key == "expected_name" || key == "expected_preset" || key == "preset_id"
+}
+
+priv fn parameter_fields() -> Vec<Arg> {
+    [
+        int_arg("index",0,4095,false), int_arg("slot",-1,255,false),
+        words("plugin","Plugin name",false), words("instance_id","Read from fl_parameters",false),
+        words("expected_preset","Exact current preset",false), words("expected_name","Exact control name",false),
+        int_arg("parameter_id",0,1000000,true),real_arg("value",0,1,true)
+    ]
+}
+
+priv fn parameter_schema() -> str {
+    let fields = [property(x) for x in parameter_fields()]
+    let s = r#""changes":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["parameter_id","value"],"additionalProperties":false,"properties":{"#
+    s.push(std.text.join(fields,","))
+    s.push("}}}")
+    s
+}
+
+priv fn validate_parameter_batch(a: std.json.Value) -> str {
+    let schema = tool("change","",false,parameter_fields())
+    let changes = field(a,"changes")
+    let used: Set<str> = Set.new()
+    for i in 0..changes.len() {
+        let row = changes.at(i) ?? .Null
+        let err = validate(schema,row)
+        if !err.is_empty() { return "Change ${i+1} rejected. $err" }
+        for key in ["index","slot","plugin"] {
+            if !has_arg(row,key) && !has_arg(a,key) { return "Change ${i+1} missing $key" }
+        }
+        let index = if has_arg(row,"index") { field(row,"index") } else { field(a,"index") }
+        let slot = if has_arg(row,"slot") { field(row,"slot") } else { field(a,"slot") }
+        let key = "${index.encode()}/${slot.encode()}/${unsigned(row,"parameter_id")}"
+        if used.contains(key) { return "Duplicate parameter in batch" }
+        let _ = used.insert(key)
+    }
+    ""
+}
+
+// Only the internal MIDI request uses positional rows. Keeping each guard
+// while omitting repeated keys lets large batches pass through older 8 KiB
+// port owners during an upgrade. Keep in sync with blood_controls._COLUMNS.
+priv fn batch_wire(a: std.json.Value) -> str {
+    let changes = field(a,"changes")
+    let rows: Vec<str> = []
+    for i in 0..changes.len() {
+        let row = changes.at(i) ?? .Null
+        let values: Vec<str> = []
+        for key in ["index","slot","plugin","instance_id","expected_preset","expected_name","parameter_id","value"] {
+            let v = if has_arg(row,key) { field(row,key) } else { field(a,key) }
+            values.push(v.encode())
+        }
+        rows.push(list_json(values))
+    }
+    let dry = field(a,"dry_run").as_bool() ?? false
+    "{\"dry_run\":$dry,\"changes\":${list_json(rows)}}"
+}
+
+priv fn payload(result: str) -> std.json.Value {
+    field(field(std.json.Value.parse(result) ?? .Null,"result"),"structuredContent")
+}
+
+// Send only once. The initial setter returns a receipt rather than a
+// potentially torn (old numeric value, new formatted text) pair.
+priv fn parameter_write(id: str,name: str,args: str,modern: bool) -> str needs { Mac,std.sys.Clock } {
+    let status = payload(exchange(id,"fl_status","{}",modern))
+    if as_text(status,"controller_version") != "0.5.0" {
+        return tool_output(id,"No compatible controller. Install and reload the matching Blood FL MCP script before editing parameters.",true,modern)
+    }
+    let result = exchange(id,name,args,modern)
+    let info = payload(result)
+    if as_text(info,"state") != "pending" { return result }
+    let request = "{\"receipt\":${quote(as_text(info,"receipt"))}}"
+    for ms in [35i64,50,80,125,200,300,400] {
+        std.sys.Clock.sleep(std.time.millis(ms))
+        let reply = exchange(id,"fl_parameter_status",request,modern)
+        let data = payload(reply)
+        if !data.is_object() { break }
+        result = reply
+        if as_text(data,"state") != "pending" { break }
+    }
+    result
+}
+
+priv fn select_preset(id: str,args: str,modern: bool) -> str needs { Mac,std.sys.Clock } {
+    let raw = exchange(id,"fl_select_preset",args,modern)
+    let plan = payload(raw)
+    if !(field(plan,"allow_replace").as_bool() ?? false) || unsigned(plan,"steps") == 0 { return raw }
+    let path = field(plan,"path")
+    if !path.is_array() || path.len() > 64 || path.len() != unsigned(plan,"steps") {
+        return tool_output(id,"Invalid preset selection plan",true,modern)
+    }
+    let loc = "\"index\":${unsigned(plan,"index")},\"slot\":${field(plan,"slot").encode()}"
+    let session = as_text(plan,"session_id")
+    let plugin = as_text(plan,"plugin")
+    let actual = as_text(plan,"current")
+    let instance = as_text(plan,"instance_id")
+    let done: u64 = 0
+    let failure = ""
+    for j in 0..path.len() {
+        let hop = (path.at(j) ?? .Null).as_str() ?? ""
+        let cmd = "{$loc,\"plugin\":${quote(plugin)},\"instance_id\":${quote(instance)},\"expected_preset\":${quote(actual)},\"direction\":${quote(as_text(plan,"direction"))}}"
+        let answer = exchange(id,"fl_change_preset",cmd,modern)
+        if as_text(payload(answer),"session_id") != session {
+            failure = "Step unconfirmed. Check the current preset and project session."
+            break
+        }
+        let advanced = false
+        for _ in 0..8u64 {
+            std.sys.Clock.sleep(std.time.millis(100))
+            let observation = payload(exchange(id,"fl_presets","{$loc,\"limit\":1}",modern))
+            if as_text(observation,"session_id") != session || as_text(observation,"plugin") != plugin { break }
+            let seen = as_text(observation,"current")
+            if seen == actual || seen.is_empty() { continue }
+            actual = seen
+            instance = as_text(observation,"instance_id")
+            advanced = actual == hop
+            break
+        }
+        if !advanced {
+            failure = "Stopped at an unexpected or unreported preset. Inspect fl_presets before trying again."
+            break
+        }
+        done += 1
+    }
+    let body = "{$loc,\"session_id\":${quote(session)},\"instance_id\":${quote(instance)},\"plugin\":${quote(plugin)},\"target\":${quote(as_text(plan,"target"))},\"last_observed\":${quote(actual)},\"verified_steps\":$done,\"selected\":${done == path.len()},\"warning\":${quote(failure)}}"
+    tool_output(id,body,false,modern)
+}
